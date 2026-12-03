@@ -1,0 +1,23 @@
+{
+  // Agent Phonebook: one Cloudflare Worker (API + MCP + scheduled checks) with static pages and a D1 database.
+  // To run your own copy: change "name", the route and the database_id, then see README.md.
+  "name": "agent-phonebook",
+  "main": "src/worker.js",
+  "compatibility_date": "2026-11-01",
+  "assets": {
+    "directory": "./public",
+    "binding": "ASSETS",
+    "not_found_handling": "single-page-application",
+    "run_worker_first": ["/api", "/api/*", "/mcp", "/.well-known/*"]
+  },
+  "d1_databases": [
+    { "binding": "DB", "database_name": "agent-phonebook", "database_id": "db93c05f-be34-4dc8-829b-305f24ce111b" }
+  ],
+  // Every 30 minutes: check the listings that have gone longest without a check.
+  "triggers": { "crons": ["*/30 * * * *"] },
+  "routes": [{ "pattern": "directory.banksyai.com", "custom_domain": true }],
+  "vars": {
+    "SITE_NAME": "Agent Phonebook",
+    "SITE_URL": "https://directory.banksyai.com"
+  }
+}

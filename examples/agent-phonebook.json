@@ -1,0 +1,13 @@
+{
+  "agents": [
+    {
+      "name": "Example Agent",
+      "description": "What your agent does, in a sentence or two.",
+      "endpoint": "https://your-host.example/mcp",
+      "protocol": "mcp",
+      "homepage": "https://your-host.example/",
+      "tags": ["example"],
+      "contact": "you@your-host.example"
+    }
+  ]
+}

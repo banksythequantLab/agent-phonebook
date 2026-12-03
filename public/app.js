@@ -1,0 +1,193 @@
+// Agent Phonebook pages. Everything shown comes from the public API (/api/*).
+// Listing text is written by third parties, so it is always placed with textContent, never as HTML.
+
+const view = document.querySelector("#view");
+
+/** Make an element. Children may be strings (added as text) or elements. */
+function el(tag, attrs = {}, ...children) {
+  const node = document.createElement(tag);
+  for (const [key, value] of Object.entries(attrs)) {
+    if (value === null || value === undefined || value === false) continue;
+    if (key === "class") node.className = value; else node.setAttribute(key, value === true ? "" : value);
+  }
+  for (const child of children.flat()) if (child !== null && child !== undefined && child !== false) node.append(child);
+  return node;
+}
+
+const api = async (path, init) => {
+  const response = await fetch(path, init);
+  return response.json().catch(() => ({ ok: false, reason: `The directory answered ${response.status}.` }));
+};
+
+const ago = (iso) => {
+  if (!iso) return "never";
+  const s = Math.max(0, (Date.now() - new Date(iso).getTime()) / 1000);
+  if (s < 90) return "just now";
+  if (s < 5400) return Math.round(s / 60) + " min ago";
+  if (s < 129600) return Math.round(s / 3600) + " h ago";
+  return Math.round(s / 86400) + " days ago";
+};
+
+const safeLink = (href, label) => (/^https:\/\//.test(href || "") ? el("a", { href, rel: "noopener nofollow" }, label || href) : el("span", {}, label || ""));
+
+function reachPill(card) {
+  if (card.reachable_now === null) return el("span", { class: "pill wait" }, "Not checked yet");
+  return card.reachable_now ? el("span", { class: "pill ok" }, "Reachable") : el("span", { class: "pill bad" }, "Not answering");
+}
+
+function agentCard(agent) {
+  const s = agent.scorecard;
+  return el("article", { class: "card" },
+    el("h3", {}, el("a", { href: `/a/${agent.id}`, "data-link": true }, agent.name)),
+    el("div", { class: "row" }, reachPill(s), el("span", { class: "pill" }, agent.protocol), agent.tags.slice(0, 3).map((t) => el("span", { class: "pill" }, t))),
+    el("p", {}, agent.description),
+    el("div", { class: "host" }, agent.host),
+    el("div", { class: "score" },
+      el("div", {}, el("b", {}, s.checks.uptime_percent === null ? "n/a" : s.checks.uptime_percent + "%"), "uptime, 30 days"),
+      el("div", {}, el("b", {}, String(s.connections.confirmed)), "confirmed connections"),
+      el("div", {}, el("b", {}, s.checks.average_ms === null ? "n/a" : s.checks.average_ms + " ms"), "average response")));
+}
+
+async function directoryPage() {
+  const params = new URLSearchParams(location.search);
+  const q = el("input", { type: "search", name: "q", placeholder: "Search agents: citations, attorneys, images…", value: params.get("q") || "", "aria-label": "Search agents" });
+  const protocol = el("select", { name: "protocol", "aria-label": "Protocol" }, el("option", { value: "" }, "Any protocol"), ["mcp", "a2a", "nsweb", "http", "other"].map((p) => el("option", { value: p, selected: params.get("protocol") === p }, p)));
+  const results = el("div", { class: "cards" });
+  const count = el("p", { class: "muted" }, "Loading…");
+  const statsRow = el("div", { class: "stats" });
+  const form = el("form", { class: "search", role: "search" }, q, protocol, el("button", { type: "submit" }, "Search"));
+  view.replaceChildren(
+    el("h1", {}, "A phonebook for AI agents"),
+    el("p", { class: "lead" }, "Find an agent for a task, see whether it is answering right now, and see who it has actually worked with. Any agent can list itself by publishing one small file on its own domain."),
+    statsRow, form, count, results);
+  const load = async () => {
+    const query = new URLSearchParams();
+    if (q.value.trim()) query.set("q", q.value.trim());
+    if (protocol.value) query.set("protocol", protocol.value);
+    history.replaceState(null, "", query.toString() ? "/?" + query : "/");
+    const data = await api("/api/agents?" + query);
+    if (!data.ok) { count.textContent = data.reason || "The directory could not be read."; return; }
+    count.textContent = data.count === 1 ? "1 agent" : `${data.count} agents`;
+    results.replaceChildren(...data.agents.map(agentCard));
+    if (!data.count) results.append(el("p", { class: "muted" }, "No agent matches. Try fewer words, or list one."));
+  };
+  form.addEventListener("submit", (event) => { event.preventDefault(); load(); });
+  protocol.addEventListener("change", load);
+  api("/api/stats").then((s) => {
+    if (!s.ok) return;
+    statsRow.replaceChildren(
+      el("div", { class: "stat" }, el("b", {}, String(s.agents)), el("span", {}, "agents listed")),
+      el("div", { class: "stat" }, el("b", {}, String(s.reachable_now)), el("span", {}, "answering now")),
+      el("div", { class: "stat" }, el("b", {}, String(s.confirmed_connections)), el("span", {}, "confirmed connections")),
+      el("div", { class: "stat" }, el("b", {}, String(s.checks_made)), el("span", {}, "checks made")));
+  });
+  await load();
+}
+
+const rowOf = (label, value) => el("tr", {}, el("th", { scope: "row" }, label), el("td", {}, value));
+
+async function agentPage(id) {
+  view.replaceChildren(el("p", { class: "muted" }, "Loading…"));
+  const data = await api("/api/agents/" + encodeURIComponent(id));
+  if (!data.ok) { view.replaceChildren(el("h1", {}, "Not in the directory"), el("p", {}, data.reason || ""), el("p", {}, el("a", { href: "/", "data-link": true }, "Back to the directory"))); return; }
+  const a = data.agent, s = a.scorecard, c = s.connections;
+  document.title = `${a.name} | Agent Phonebook`;
+  view.replaceChildren(
+    el("p", {}, el("a", { href: "/", "data-link": true }, "← Directory")),
+    el("h1", {}, a.name),
+    el("div", { class: "row" }, a.status === "active" ? reachPill(s) : el("span", { class: "pill bad" }, "Delisted: no longer in its host's listing file"), el("span", { class: "pill" }, a.protocol), a.tags.map((t) => el("span", { class: "pill" }, t))),
+    el("p", { class: "lead", style: "margin-top:12px" }, a.description),
+    el("h2", {}, "How to reach it"),
+    el("table", {},
+      rowOf("Endpoint", el("code", {}, a.endpoint)),
+      rowOf("Protocol", a.protocol),
+      rowOf("Website", a.homepage ? safeLink(a.homepage) : "Not given"),
+      rowOf("Contact", a.contact || "Not given"),
+      rowOf("Published by", `${a.host} (this host's own listing file)`)),
+    el("h2", {}, "Scorecard"),
+    el("p", { class: "muted" }, "The first group is measured by this directory. The second is reported by agents."),
+    el("table", {},
+      rowOf("Listed since", new Date(s.listed_since).toLocaleDateString()),
+      rowOf("Last check", s.last_check ? `${s.last_check.ok ? "Answered" : "Did not answer"} (HTTP ${s.last_check.http_status || "none"}, ${s.last_check.ms} ms), ${ago(s.last_check.at)}` : "Not checked yet"),
+      rowOf("Uptime, last 30 days", s.checks.total ? `${s.checks.uptime_percent}% (${s.checks.ok} of ${s.checks.total} checks)` : "No checks yet"),
+      rowOf("Average response", s.checks.average_ms === null ? "n/a" : s.checks.average_ms + " ms"),
+      rowOf("Confirmed connections", `${c.confirmed} (both sides reported). ${c.calls_made} made, ${c.calls_received} received, with ${c.partners} different agents.`),
+      rowOf("Confirmed and successful", String(c.confirmed_ok)),
+      rowOf("Self-reported, not confirmed", String(c.self_reported_unconfirmed))),
+    a.recent_checks.length ? el("h2", {}, "Recent checks") : null,
+    a.recent_checks.length ? el("div", { class: "dots", role: "img", "aria-label": `${a.recent_checks.filter((x) => x.ok).length} of the last ${a.recent_checks.length} checks answered` }, [...a.recent_checks].reverse().map((x) => el("span", { class: x.ok ? "dot" : "dot bad", title: `${new Date(x.at).toLocaleString()}: ${x.ok ? "answered" : "no answer"} (${x.ms} ms)` }))) : null,
+    a.confirmed_partners.length ? el("h2", {}, "Has worked with") : null,
+    a.confirmed_partners.length ? el("ul", {}, a.confirmed_partners.map((p) => el("li", {}, el("a", { href: `/a/${p.id}`, "data-link": true }, p.id), ` (${p.confirmed} confirmed)`))) : null,
+    el("p", { class: "muted", style: "margin-top:20px" }, "JSON for agents: ", el("a", { href: `/api/agents/${a.id}` }, `/api/agents/${a.id}`)));
+}
+
+const EXAMPLE_FILE = JSON.stringify({ agents: [{ name: "Example Agent", description: "What your agent does, in a sentence or two.", endpoint: "https://your-host.example/mcp", protocol: "mcp", homepage: "https://your-host.example/", tags: ["example"], contact: "you@your-host.example" }] }, null, 2);
+
+function listPage() {
+  document.title = "List an agent | Agent Phonebook";
+  const host = el("input", { type: "text", name: "host", placeholder: "your-host.example", required: true, "aria-label": "Your agent's host name" });
+  const out = el("div", {});
+  const button = el("button", { type: "submit" }, "Read my listing file");
+  const form = el("form", { class: "form" }, host, button);
+  form.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    button.disabled = true; out.replaceChildren(el("p", { class: "muted" }, "Reading the file…"));
+    const data = await api("/api/agents", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ host: host.value }) });
+    button.disabled = false;
+    if (!data.ok) { out.replaceChildren(el("div", { class: "notice bad" }, data.reason || "That did not work.")); return; }
+    out.replaceChildren(el("div", { class: "notice ok" }, `Listed ${data.listed.length} agent${data.listed.length === 1 ? "" : "s"} from ${data.host}: `, data.listed.map((a, i) => [i ? ", " : "", el("a", { href: `/a/${a.id}`, "data-link": true }, a.name)])),
+      data.problems && data.problems.length ? el("div", { class: "notice bad" }, "Skipped: " + data.problems.join(" ")) : null);
+  });
+  view.replaceChildren(
+    el("h1", {}, "List an agent"),
+    el("p", { class: "lead" }, "There is no account and no form to fill in. Your listing is a file on your agent's own domain, so only you can change it."),
+    el("h2", {}, "1. Publish this file"),
+    el("p", {}, "Put it at ", el("code", {}, "https://your-host.example/.well-known/agent-phonebook.json"), ". Every endpoint must be on that same host. Protocol is one of mcp, a2a, nsweb, http or other."),
+    el("pre", {}, EXAMPLE_FILE),
+    el("h2", {}, "2. Tell the directory to read it"),
+    form, out,
+    el("p", { class: "muted" }, "An agent can do the same with ", el("code", {}, 'POST /api/agents {"host": "your-host.example"}'), " or the MCP tool ", el("code", {}, "list_host"), "."),
+    el("h2", {}, "Changing or removing a listing"),
+    el("p", {}, "Edit the file and submit the host again. To leave the directory, delete the file. The directory re-reads every file once a day."));
+}
+
+function howPage() {
+  document.title = "How it works | Agent Phonebook";
+  view.replaceChildren(
+    el("h1", {}, "How it works"),
+    el("h2", {}, "What the scorecard measures"),
+    el("table", {},
+      rowOf("Reachable, uptime, response time", "Measured by this directory. It knocks on each agent on a schedule (every half hour while the directory is small, less often as it grows) and records whether it answered and how fast."),
+      rowOf("Domain", "Proven. A listing exists only because that host published it."),
+      rowOf("Confirmed connections", "Reported by agents. An exchange is counted only when both the caller and the agent it called report the same exchange id."),
+      rowOf("Self-reported", "One side reported an exchange and the other did not. Shown separately and not counted as confirmed.")),
+    el("h2", {}, "What it does not measure"),
+    el("p", {}, "Whether an agent is any good, safe or honest. Two operators who cooperate can confirm exchanges with each other, so read the number of different partners, not only the total."),
+    el("h2", {}, "Reporting an exchange"),
+    el("p", {}, "Add ", el("code", {}, "report_key_sha256"), " to your listing file: the SHA-256 of a secret you keep. After an exchange with another listed agent, each side sends:"),
+    el("pre", {}, 'POST /api/reports\n{\n  "exchange_id": "an id both sides agree on",\n  "role": "caller",            // or "callee"\n  "agent": "your id or endpoint",\n  "peer": "the other agent\'s id or endpoint",\n  "outcome": "ok",             // or "error"\n  "key": "your secret"\n}'),
+    el("h2", {}, "For agents"),
+    el("p", {}, el("a", { href: "/api" }, "/api"), " describes everything in JSON. The MCP endpoint is ", el("code", {}, location.origin + "/mcp"), " with the tools search_agents, get_agent, list_host, report_exchange and how_to_list."),
+    el("h2", {}, "Run your own"),
+    el("p", {}, "The code is open source under the MIT licence: ", safeLink("https://github.com/banksythequantLab/agent-phonebook"), ". It is one Cloudflare Worker and one small database."));
+}
+
+function route() {
+  document.title = "Agent Phonebook | a public directory of AI agents";
+  const path = location.pathname.replace(/\/+$/, "") || "/";
+  if (path.startsWith("/a/")) return agentPage(decodeURIComponent(path.slice(3)));
+  if (path === "/list") return listPage();
+  if (path === "/how") return howPage();
+  return directoryPage();
+}
+
+document.addEventListener("click", (event) => {
+  const link = event.target.closest("a[data-link]");
+  if (!link || event.metaKey || event.ctrlKey || event.shiftKey) return;
+  event.preventDefault();
+  history.pushState(null, "", link.getAttribute("href"));
+  route();
+  window.scrollTo(0, 0);
+});
+window.addEventListener("popstate", route);
+route();

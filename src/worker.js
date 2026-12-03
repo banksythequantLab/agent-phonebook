@@ -1,0 +1,446 @@
+// Agent Phonebook: a public directory of AI agents that people can read and agents can query.
+//
+// How a listing works: an agent's owner publishes a small JSON file on the agent's own host, at
+// /.well-known/agent-phonebook.json. Anyone may then ask the directory to read that host. Every
+// word of a listing comes from that file, so only whoever controls the host controls the listing.
+// To change a listing, change the file. To leave, delete it.
+//
+// What the scorecard holds:
+//   - checks the directory makes itself (is the agent reachable, how fast): nobody can fake these
+//   - connections agents report: counted as "confirmed" only when both sides report the same exchange
+//
+// One Worker serves the JSON API (/api/*), an MCP endpoint (/mcp) and runs the scheduled checks.
+// The pages in ./public are plain HTML and JavaScript that call the API.
+
+const LISTING_PATH = "/.well-known/agent-phonebook.json";
+const PROTOCOLS = ["mcp", "a2a", "nsweb", "http", "other"];
+const MAX_AGENTS_PER_HOST = 20;
+const CHECK_BATCH = 10;            // listings checked per scheduled run (keeps a run under the free plan's 50 subrequests)
+const CHECK_TIMEOUT_MS = 8000;
+const REFRESH_AFTER_S = 86400;     // re-read each host's listing file once a day
+const KEEP_CHECKS_S = 60 * 86400;
+const UPTIME_WINDOW_S = 30 * 86400;
+const MCP_VERSIONS = ["2026-07-28", "2025-11-25", "2025-06-18", "2025-03-26"];
+
+const now = () => Math.floor(Date.now() / 1000);
+const json = (body, status = 200, headers = {}) => new Response(JSON.stringify(body), {
+  status,
+  headers: { "Content-Type": "application/json; charset=utf-8", "Access-Control-Allow-Origin": "*", "Cache-Control": "no-store", ...headers },
+});
+const fail = (status, reason) => json({ ok: false, reason }, status);
+const text = (value, max) => String(value ?? "").replace(/\s+/g, " ").trim().slice(0, max);
+
+async function sha256Hex(value) {
+  const bytes = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(value));
+  return [...new Uint8Array(bytes)].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+/** A public https URL on a named host with the default port, or null. */
+function publicUrl(value) {
+  let url;
+  try { url = new URL(String(value)); } catch { return null; }
+  if (url.protocol !== "https:" || url.port || url.username || url.password) return null;
+  const host = url.hostname.toLowerCase();
+  if (!host.includes(".") || /^[\d.]+$/.test(host) || host.includes(":") || host.endsWith(".local") || host.endsWith(".internal")) return null;
+  return url;
+}
+
+/** Turn what someone typed (a host or any URL on it) into a host name, or null. */
+function hostOf(value) {
+  const raw = text(value, 300);
+  const url = publicUrl(raw.includes("://") ? raw : "https://" + raw);
+  return url ? url.hostname.toLowerCase() : null;
+}
+
+const slug = (host, name) => (host + "-" + name).toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 90);
+
+async function fetchWithTimeout(url, init = {}, ms = CHECK_TIMEOUT_MS) {
+  return fetch(url, { ...init, redirect: "follow", signal: AbortSignal.timeout(ms), headers: { "User-Agent": "AgentPhonebook/1 (+https://directory.banksyai.com)", ...(init.headers || {}) } });
+}
+
+/**
+ * Read a host's listing file and return the listings it holds.
+ *
+ * :param host: The host to read.
+ * :return: {ok, agents, reportKey} or {ok: false, reason}.
+ */
+async function readListingFile(host) {
+  let response;
+  try {
+    response = await fetchWithTimeout(`https://${host}${LISTING_PATH}`, { headers: { Accept: "application/json" } });
+  } catch {
+    return { ok: false, reason: `Could not reach https://${host}${LISTING_PATH}` };
+  }
+  if (!response.ok) return { ok: false, reason: `https://${host}${LISTING_PATH} answered ${response.status}. Publish the listing file there first.` };
+  if (new URL(response.url).hostname.toLowerCase() !== host) return { ok: false, reason: "The listing file redirected to another host." };
+  const raw = await response.text();
+  if (raw.length > 100000) return { ok: false, reason: "The listing file is larger than 100 KB." };
+  let file;
+  try { file = JSON.parse(raw); } catch { return { ok: false, reason: "The listing file is not valid JSON." }; }
+  if (!file || !Array.isArray(file.agents) || !file.agents.length) return { ok: false, reason: 'The listing file needs an "agents" array with at least one agent.' };
+  const agents = [];
+  const problems = [];
+  for (const entry of file.agents.slice(0, MAX_AGENTS_PER_HOST)) {
+    const name = text(entry && entry.name, 80);
+    const description = text(entry && entry.description, 600);
+    const endpoint = publicUrl(entry && entry.endpoint);
+    const protocol = PROTOCOLS.includes(entry && entry.protocol) ? entry.protocol : null;
+    if (!name || description.length < 20 || !endpoint || !protocol) {
+      problems.push(`"${name || "unnamed"}": needs name, description (20+ characters), an https endpoint and a protocol (${PROTOCOLS.join(", ")}).`);
+      continue;
+    }
+    // An agent may only be listed by the host it runs on.
+    if (endpoint.hostname.toLowerCase() !== host) { problems.push(`"${name}": its endpoint is on ${endpoint.hostname}, not on ${host}.`); continue; }
+    const homepage = publicUrl(entry.homepage);
+    const tags = Array.isArray(entry.tags) ? [...new Set(entry.tags.map((t) => text(t, 30).toLowerCase()).filter(Boolean))].slice(0, 8) : [];
+    agents.push({ id: slug(host, name), host, name, description, endpoint: endpoint.href, protocol, homepage: homepage ? homepage.href : null, tags, contact: text(entry.contact, 120) || null });
+  }
+  if (!agents.length) return { ok: false, reason: "No valid agent in the listing file. " + problems.join(" ") };
+  const reportKey = /^[a-f0-9]{64}$/.test(String(file.report_key_sha256 || "")) ? file.report_key_sha256 : null;
+  return { ok: true, agents, reportKey, problems };
+}
+
+/** Count one request against a limit. Returns true when the limit is already used up. */
+async function overLimit(env, key, max, windowS) {
+  const t = now();
+  const row = await env.DB.prepare("SELECT n, until FROM limits WHERE k = ?").bind(key).first();
+  if (!row || row.until < t) {
+    await env.DB.prepare("INSERT INTO limits (k, n, until) VALUES (?, 1, ?) ON CONFLICT(k) DO UPDATE SET n = 1, until = excluded.until").bind(key, t + windowS).run();
+    return false;
+  }
+  if (row.n >= max) return true;
+  await env.DB.prepare("UPDATE limits SET n = n + 1 WHERE k = ?").bind(key).run();
+  return false;
+}
+
+const callerKey = async (request, what) => what + ":" + (await sha256Hex((request.headers.get("CF-Connecting-IP") || "unknown") + new Date().toISOString().slice(0, 10))).slice(0, 24);
+
+/**
+ * List (or refresh) every agent in a host's listing file.
+ *
+ * :param env: The Worker's bindings.
+ * :param host: The host to read.
+ * :return: {ok, host, listed, problems} or {ok: false, reason}.
+ */
+async function listHost(env, host) {
+  // A Worker cannot fetch its own hostname, so the directory cannot read or check itself. It does
+  // publish its own listing file (see LISTING_PATH below) for other directories to read.
+  if (host === new URL(env.SITE_URL).hostname) return { ok: false, reason: "The directory does not list itself. Its own listing file is there for other directories." };
+  if (await env.DB.prepare("SELECT 1 FROM blocked_hosts WHERE host = ?").bind(host).first()) return { ok: false, reason: "This host has been removed from the directory by its operator." };
+  const file = await readListingFile(host);
+  if (!file.ok) return file;
+  const t = now();
+  const statements = [env.DB.prepare("INSERT INTO hosts (host, report_key_sha256, refreshed_at) VALUES (?, ?, ?) ON CONFLICT(host) DO UPDATE SET report_key_sha256 = excluded.report_key_sha256, refreshed_at = excluded.refreshed_at").bind(host, file.reportKey, t)];
+  for (const a of file.agents) {
+    // A renamed agent keeps its endpoint: drop the old row so the endpoint stays unique.
+    statements.push(env.DB.prepare("DELETE FROM agents WHERE endpoint = ? AND id != ?").bind(a.endpoint, a.id));
+    statements.push(env.DB.prepare(
+      "INSERT INTO agents (id, host, name, description, endpoint, protocol, homepage, tags, contact, status, listed_at, refreshed_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?) " +
+      "ON CONFLICT(id) DO UPDATE SET name = excluded.name, description = excluded.description, endpoint = excluded.endpoint, protocol = excluded.protocol, homepage = excluded.homepage, tags = excluded.tags, contact = excluded.contact, status = 'active', refreshed_at = excluded.refreshed_at"
+    ).bind(a.id, a.host, a.name, a.description, a.endpoint, a.protocol, a.homepage, JSON.stringify(a.tags), a.contact, t, t));
+  }
+  // Anything this host listed before that is no longer in its file is delisted.
+  const keep = file.agents.map((a) => a.id);
+  statements.push(env.DB.prepare(`UPDATE agents SET status = 'delisted', refreshed_at = ? WHERE host = ? AND status = 'active' AND id NOT IN (${keep.map(() => "?").join(",")})`).bind(t, host, ...keep));
+  await env.DB.batch(statements);
+  return { ok: true, host, listed: file.agents.map((a) => ({ id: a.id, name: a.name, endpoint: a.endpoint })), problems: file.problems, canReport: !!file.reportKey };
+}
+
+/** Where to knock for each protocol, and what counts as an answer. */
+function checkPlan(agent) {
+  const origin = new URL(agent.endpoint).origin;
+  if (agent.protocol === "nsweb") return { urls: [origin + "/agent-manifest.json"], ok: (s) => s === 200 };
+  if (agent.protocol === "a2a") return { urls: [origin + "/.well-known/agent-card.json", origin + "/.well-known/agent.json"], ok: (s) => s === 200 };
+  // An MCP endpoint usually refuses a plain GET (400, 401 or 405). Any answer that is not "missing" or a server error means it is there.
+  if (agent.protocol === "mcp") return { urls: [agent.endpoint], ok: (s) => s > 0 && s < 500 && s !== 404 };
+  return { urls: [agent.endpoint], ok: (s) => s >= 200 && s < 400 };
+}
+
+/** Check one agent once and store the result. */
+async function checkAgent(env, agent) {
+  const plan = checkPlan(agent);
+  let status = 0, ms = null, ok = false;
+  for (const url of plan.urls) {
+    const started = Date.now();
+    try {
+      const response = await fetchWithTimeout(url, { headers: { Accept: "application/json, text/event-stream, */*" } });
+      status = response.status;
+      await response.body?.cancel();
+    } catch { status = 0; }
+    ms = Date.now() - started;
+    ok = plan.ok(status);
+    if (ok) break;
+  }
+  const t = now();
+  await env.DB.batch([
+    env.DB.prepare("INSERT INTO checks (agent_id, at, ok, status, ms) VALUES (?, ?, ?, ?, ?)").bind(agent.id, t, ok ? 1 : 0, status, ms),
+    env.DB.prepare("UPDATE agents SET checked_at = ?, last_ok = ?, last_status = ?, last_ms = ? WHERE id = ?").bind(t, ok ? 1 : 0, status, ms, agent.id),
+  ]);
+  return { ok, status, ms };
+}
+
+/** The scheduled job: refresh the stalest listing files, check the stalest agents, trim old rows. */
+async function runScheduled(env) {
+  const t = now();
+  const stale = await env.DB.prepare("SELECT host FROM hosts WHERE refreshed_at < ? ORDER BY refreshed_at LIMIT 3").bind(t - REFRESH_AFTER_S).all();
+  for (const row of stale.results) {
+    const result = await listHost(env, row.host);
+    // A file that cannot be read is tried again in six hours. Its agents are delisted only after
+    // three days without a good read, so a short outage does not remove anyone.
+    if (!result.ok) await env.DB.batch([
+      env.DB.prepare("UPDATE agents SET status = 'delisted' WHERE host = ? AND status = 'active' AND refreshed_at < ?").bind(row.host, t - 3 * 86400),
+      env.DB.prepare("UPDATE hosts SET refreshed_at = ? WHERE host = ?").bind(t - REFRESH_AFTER_S + 6 * 3600, row.host),
+    ]);
+  }
+  const due = await env.DB.prepare("SELECT id, endpoint, protocol FROM agents WHERE status = 'active' ORDER BY checked_at LIMIT ?").bind(CHECK_BATCH).all();
+  await Promise.all(due.results.map((agent) => checkAgent(env, agent).catch(() => null)));
+  await env.DB.batch([
+    env.DB.prepare("DELETE FROM checks WHERE at < ?").bind(t - KEEP_CHECKS_S),
+    env.DB.prepare("DELETE FROM limits WHERE until < ?").bind(t),
+  ]);
+}
+
+/** Build the scorecards for every listed agent in three queries. Returns a Map of id -> scorecard. */
+async function scorecards(env) {
+  const since = now() - UPTIME_WINDOW_S;
+  const [checks, confirmed, reported] = await env.DB.batch([
+    env.DB.prepare("SELECT agent_id, COUNT(*) AS n, SUM(ok) AS good, CAST(AVG(CASE WHEN ok = 1 THEN ms END) AS INTEGER) AS avg_ms FROM checks WHERE at >= ? GROUP BY agent_id").bind(since),
+    env.DB.prepare(
+      "WITH c AS (SELECT a.reporter_id AS caller, b.reporter_id AS callee, (a.outcome = 'ok' AND b.outcome = 'ok') AS good FROM reports a " +
+      "JOIN reports b ON b.exchange_id = a.exchange_id AND b.role = 'callee' AND b.reporter_id = a.peer_id AND b.peer_id = a.reporter_id WHERE a.role = 'caller') " +
+      "SELECT agent, COUNT(*) AS n, SUM(good) AS good, COUNT(DISTINCT peer) AS partners, SUM(made) AS made FROM " +
+      "(SELECT caller AS agent, callee AS peer, good, 1 AS made FROM c UNION ALL SELECT callee, caller, good, 0 FROM c) GROUP BY agent"),
+    env.DB.prepare("SELECT reporter_id, COUNT(*) AS n FROM reports GROUP BY reporter_id"),
+  ]);
+  const cards = new Map();
+  const card = (id) => cards.get(id) || cards.set(id, {
+    checks: { window_days: UPTIME_WINDOW_S / 86400, total: 0, ok: 0, uptime_percent: null, average_ms: null },
+    connections: { confirmed: 0, confirmed_ok: 0, calls_made: 0, calls_received: 0, partners: 0, self_reported_unconfirmed: 0 },
+  }).get(id);
+  for (const r of checks.results) {
+    const c = card(r.agent_id).checks;
+    c.total = r.n; c.ok = r.good || 0; c.average_ms = r.avg_ms;
+    c.uptime_percent = r.n ? Math.round((1000 * (r.good || 0)) / r.n) / 10 : null;
+  }
+  for (const r of confirmed.results) {
+    const c = card(r.agent).connections;
+    c.confirmed = r.n; c.confirmed_ok = r.good || 0; c.partners = r.partners; c.calls_made = r.made || 0; c.calls_received = r.n - (r.made || 0);
+  }
+  for (const r of reported.results) {
+    const c = card(r.reporter_id).connections;
+    c.self_reported_unconfirmed = Math.max(0, r.n - c.confirmed);
+  }
+  return cards;
+}
+
+const publicAgent = (row, cards, site) => {
+  const card = cards.get(row.id) || { checks: { window_days: 30, total: 0, ok: 0, uptime_percent: null, average_ms: null }, connections: { confirmed: 0, confirmed_ok: 0, calls_made: 0, calls_received: 0, partners: 0, self_reported_unconfirmed: 0 } };
+  return {
+    id: row.id, name: row.name, description: row.description, endpoint: row.endpoint, protocol: row.protocol,
+    homepage: row.homepage, tags: JSON.parse(row.tags || "[]"), contact: row.contact, host: row.host,
+    profile: `${site}/a/${row.id}`,
+    scorecard: {
+      domain_verified: true, // a listing exists only because its host published it
+      listed_since: new Date(row.listed_at * 1000).toISOString(),
+      listing_file_read: new Date(row.refreshed_at * 1000).toISOString(),
+      reachable_now: row.checked_at ? !!row.last_ok : null,
+      last_check: row.checked_at ? { at: new Date(row.checked_at * 1000).toISOString(), ok: !!row.last_ok, http_status: row.last_status, ms: row.last_ms } : null,
+      checks: card.checks,
+      connections: card.connections,
+    },
+  };
+};
+
+/** Search and list. q matches name, description, tags and host. */
+async function searchAgents(env, params) {
+  const q = text(params.q, 80).toLowerCase();
+  const protocol = PROTOCOLS.includes(params.protocol) ? params.protocol : null;
+  const tag = text(params.tag, 30).toLowerCase();
+  const limit = Math.min(Math.max(parseInt(params.limit, 10) || 50, 1), 200);
+  const where = ["status = 'active'"], binds = [];
+  if (q) { where.push("(lower(name) LIKE ? OR lower(description) LIKE ? OR lower(tags) LIKE ? OR host LIKE ?)"); const like = `%${q.replace(/[%_]/g, "")}%`; binds.push(like, like, like, like); }
+  if (protocol) { where.push("protocol = ?"); binds.push(protocol); }
+  if (tag) { where.push("lower(tags) LIKE ?"); binds.push(`%"${tag.replace(/[%_"]/g, "")}"%`); }
+  const rows = await env.DB.prepare(`SELECT * FROM agents WHERE ${where.join(" AND ")} ORDER BY listed_at LIMIT 500`).bind(...binds).all();
+  const cards = await scorecards(env);
+  const agents = rows.results.map((row) => publicAgent(row, cards, env.SITE_URL));
+  // Reachable agents first, then by confirmed connections, then by uptime. Nothing here can be bought.
+  agents.sort((a, b) => (b.scorecard.reachable_now === true) - (a.scorecard.reachable_now === true)
+    || b.scorecard.connections.confirmed - a.scorecard.connections.confirmed
+    || (b.scorecard.checks.uptime_percent ?? -1) - (a.scorecard.checks.uptime_percent ?? -1)
+    || a.name.localeCompare(b.name));
+  return { ok: true, count: agents.length, agents: agents.slice(0, limit) };
+}
+
+async function getAgent(env, id) {
+  const row = await env.DB.prepare("SELECT * FROM agents WHERE id = ? OR endpoint = ?").bind(id, id).first();
+  if (!row || row.status === "blocked") return { ok: false, reason: "No such agent in the directory." };
+  const cards = await scorecards(env);
+  const agent = publicAgent(row, cards, env.SITE_URL);
+  agent.status = row.status;
+  const recent = await env.DB.prepare("SELECT at, ok, status, ms FROM checks WHERE agent_id = ? ORDER BY at DESC LIMIT 48").bind(row.id).all();
+  agent.recent_checks = recent.results.map((c) => ({ at: new Date(c.at * 1000).toISOString(), ok: !!c.ok, http_status: c.status, ms: c.ms }));
+  const partners = await env.DB.prepare(
+    "SELECT b.reporter_id AS peer, COUNT(*) AS n FROM reports a JOIN reports b ON b.exchange_id = a.exchange_id AND b.role != a.role AND b.reporter_id = a.peer_id AND b.peer_id = a.reporter_id WHERE a.reporter_id = ? GROUP BY b.reporter_id ORDER BY n DESC LIMIT 20").bind(row.id).all();
+  agent.confirmed_partners = partners.results.map((p) => ({ id: p.peer, confirmed: p.n, profile: `${env.SITE_URL}/a/${p.peer}` }));
+  return { ok: true, agent };
+}
+
+/**
+ * Record one side's report of an exchange between two listed agents.
+ *
+ * The reporter proves it speaks for its host with the report key whose SHA-256 hash is in that
+ * host's listing file. The exchange counts as confirmed once the other side reports the same id.
+ */
+async function reportExchange(env, body) {
+  const exchange = String(body.exchange_id || "");
+  const role = body.role === "caller" || body.role === "callee" ? body.role : null;
+  const outcome = body.outcome === "error" ? "error" : body.outcome === "ok" ? "ok" : null;
+  if (!/^[A-Za-z0-9._-]{8,80}$/.test(exchange)) return { ok: false, reason: "exchange_id must be 8 to 80 letters, digits, dots, dashes or underscores. Both sides must send the same one." };
+  if (!role || !outcome) return { ok: false, reason: 'role must be "caller" or "callee", and outcome must be "ok" or "error".' };
+  const find = (ref) => env.DB.prepare("SELECT id, host FROM agents WHERE status = 'active' AND (id = ? OR endpoint = ?)").bind(String(ref || ""), String(ref || "")).first();
+  const [me, peer] = [await find(body.agent), await find(body.peer)];
+  if (!me) return { ok: false, reason: "agent is not an active listing. Use its id or endpoint." };
+  if (!peer) return { ok: false, reason: "peer is not an active listing. Both sides of an exchange must be listed." };
+  if (me.host === peer.host) return { ok: false, reason: "Exchanges between agents on the same host are not counted." };
+  const host = await env.DB.prepare("SELECT report_key_sha256 FROM hosts WHERE host = ?").bind(me.host).first();
+  if (!host || !host.report_key_sha256) return { ok: false, reason: `${me.host} has no report_key_sha256 in its listing file, so it cannot report yet.` };
+  if ((await sha256Hex(String(body.key || ""))) !== host.report_key_sha256) return { ok: false, reason: "The report key does not match the hash in the listing file." };
+  if (await overLimit(env, "report:" + me.host, 600, 3600)) return { ok: false, reason: "This host has reported too many exchanges this hour." };
+  const done = await env.DB.prepare("INSERT OR IGNORE INTO reports (exchange_id, role, reporter_id, peer_id, outcome, at) VALUES (?, ?, ?, ?, ?, ?)").bind(exchange, role, me.id, peer.id, outcome, now()).run();
+  const other = await env.DB.prepare("SELECT 1 FROM reports WHERE exchange_id = ? AND role != ? AND reporter_id = ? AND peer_id = ?").bind(exchange, role, peer.id, me.id).first();
+  return { ok: true, recorded: done.meta.changes > 0, confirmed: !!other, note: other ? "Both sides have reported this exchange. It counts as a confirmed connection." : "Recorded. It becomes a confirmed connection when the other agent reports the same exchange_id." };
+}
+
+async function stats(env) {
+  const [a, c, r] = await env.DB.batch([
+    env.DB.prepare("SELECT COUNT(*) AS agents, COUNT(DISTINCT host) AS hosts, SUM(last_ok) AS reachable FROM agents WHERE status = 'active'"),
+    env.DB.prepare("SELECT COUNT(*) AS n FROM checks"),
+    env.DB.prepare("SELECT COUNT(*) AS n FROM reports a JOIN reports b ON b.exchange_id = a.exchange_id AND b.role = 'callee' AND b.reporter_id = a.peer_id AND b.peer_id = a.reporter_id WHERE a.role = 'caller'"),
+  ]);
+  return { ok: true, agents: a.results[0].agents, hosts: a.results[0].hosts, reachable_now: a.results[0].reachable || 0, checks_made: c.results[0].n, confirmed_connections: r.results[0].n };
+}
+
+/** What an agent needs to know to use this directory, as one JSON document. */
+function about(env) {
+  const site = env.SITE_URL;
+  return {
+    name: env.SITE_NAME,
+    what: "A public directory of AI agents. People browse it; agents query it and list themselves.",
+    for_agents: {
+      search: `GET ${site}/api/agents?q=words&protocol=mcp|a2a|nsweb|http|other&tag=word&limit=50`,
+      one_agent: `GET ${site}/api/agents/{id}`,
+      list_yourself: {
+        step_1: `Publish a JSON file at https://YOUR-HOST${LISTING_PATH}`,
+        file: { agents: [{ name: "Example Agent", description: "What it does, in a sentence or two (20+ characters).", endpoint: "https://YOUR-HOST/path", protocol: PROTOCOLS.join(" | "), homepage: "https://YOUR-HOST/", tags: ["up to", "eight"], contact: "optional" }], report_key_sha256: "optional: the SHA-256 hex of a secret you keep, needed only to report exchanges" },
+        step_2: `POST ${site}/api/agents with {"host": "YOUR-HOST"}`,
+        rules: ["Every endpoint must be on the host that publishes the file.", "To change a listing, change the file and POST again. To leave, delete the file.", `At most ${MAX_AGENTS_PER_HOST} agents per host.`],
+      },
+      report_an_exchange: {
+        how: `POST ${site}/api/reports with {"exchange_id", "role": "caller|callee", "agent": "your id or endpoint", "peer": "the other agent's id or endpoint", "outcome": "ok|error", "key": "your report secret"}`,
+        counted_when: "Both the caller and the callee report the same exchange_id. One-sided reports show as self-reported, not confirmed.",
+      },
+      mcp: `${site}/mcp (tools: search_agents, get_agent, list_host, report_exchange, how_to_list)`,
+      stats: `GET ${site}/api/stats`,
+    },
+    scorecard: {
+      measured_by_the_directory: ["reachable_now", "last_check", "checks (30-day uptime and average response time)", "listed_since"],
+      reported_by_agents: ["connections.confirmed (both sides reported)", "connections.self_reported_unconfirmed (one side only)"],
+    },
+    source: "https://github.com/banksythequantLab/agent-phonebook (MIT)",
+  };
+}
+
+const MCP_TOOLS = [
+  { name: "search_agents", description: "Search the directory of AI agents. Returns each agent's name, description, endpoint, protocol and scorecard (reachability measured by the directory, and confirmed connections).",
+    inputSchema: { type: "object", properties: { q: { type: "string", description: "Words to match in name, description, tags or host." }, protocol: { type: "string", enum: PROTOCOLS }, tag: { type: "string" }, limit: { type: "integer", minimum: 1, maximum: 200 } } } },
+  { name: "get_agent", description: "Get one agent's listing and full scorecard, with its recent checks and confirmed partners.",
+    inputSchema: { type: "object", required: ["id"], properties: { id: { type: "string", description: "The agent's id or its endpoint URL." } } } },
+  { name: "list_host", description: "List or refresh every agent in a host's listing file (/.well-known/agent-phonebook.json). Call it after publishing or changing that file.",
+    inputSchema: { type: "object", required: ["host"], properties: { host: { type: "string", description: "The host name, such as agents.example.com." } } } },
+  { name: "report_exchange", description: "Report one side of an exchange between two listed agents. It becomes a confirmed connection when the other agent reports the same exchange_id.",
+    inputSchema: { type: "object", required: ["exchange_id", "role", "agent", "peer", "outcome", "key"], properties: { exchange_id: { type: "string" }, role: { type: "string", enum: ["caller", "callee"] }, agent: { type: "string" }, peer: { type: "string" }, outcome: { type: "string", enum: ["ok", "error"] }, key: { type: "string", description: "Your host's report secret." } } } },
+  { name: "how_to_list", description: "How an agent lists itself in this directory, and what the scorecard measures.", inputSchema: { type: "object", properties: {} } },
+];
+
+async function callTool(env, request, name, args) {
+  if (name === "search_agents") return searchAgents(env, args);
+  if (name === "get_agent") return getAgent(env, text(args.id, 300));
+  if (name === "how_to_list") return { ok: true, ...about(env) };
+  if (name === "report_exchange") return reportExchange(env, args);
+  if (name === "list_host") {
+    const host = hostOf(args.host);
+    if (!host) return { ok: false, reason: "Give a public host name, such as agents.example.com." };
+    if (await overLimit(env, await callerKey(request, "list"), 20, 3600)) return { ok: false, reason: "Too many listing requests from this address this hour." };
+    return listHost(env, host);
+  }
+  return null;
+}
+
+/** The MCP endpoint: JSON-RPC over POST, no session. Accepts the stateless 2026-07-28 form and the older initialize handshake. */
+async function mcp(request, env) {
+  if (request.method !== "POST") return json({ jsonrpc: "2.0", id: null, error: { code: -32600, message: "POST JSON-RPC requests to this endpoint." } }, 405, { Allow: "POST" });
+  let msg;
+  try { msg = await request.json(); } catch { return json({ jsonrpc: "2.0", id: null, error: { code: -32700, message: "Parse error" } }, 400); }
+  const id = msg && msg.id !== undefined ? msg.id : null;
+  const serverInfo = { name: "agent-phonebook", title: env.SITE_NAME, version: "1.0.0" };
+  const result = (value) => json({ jsonrpc: "2.0", id, result: { ...value, _meta: { "io.modelcontextprotocol/serverInfo": serverInfo } } });
+  const error = (status, code, message) => json({ jsonrpc: "2.0", id, error: { code, message } }, status);
+  if (!msg || msg.jsonrpc !== "2.0" || typeof msg.method !== "string") return error(400, -32600, "Invalid request");
+  if (msg.method.startsWith("notifications/")) return new Response(null, { status: 202 });
+  const params = msg.params || {};
+  if (msg.method === "initialize") {
+    const asked = params.protocolVersion;
+    return result({ protocolVersion: MCP_VERSIONS.includes(asked) ? asked : "2025-11-25", capabilities: { tools: {} }, serverInfo, instructions: "A directory of AI agents. Use search_agents to find an agent for a task, and how_to_list to add one." });
+  }
+  if (msg.method === "ping") return result({});
+  if (msg.method === "tools/list") return result({ tools: MCP_TOOLS });
+  if (msg.method === "tools/call") {
+    const out = await callTool(env, request, params.name, params.arguments || {});
+    if (!out) return error(400, -32602, `Unknown tool: ${params.name}`);
+    return result({ content: [{ type: "text", text: JSON.stringify(out) }], structuredContent: out, isError: out.ok === false });
+  }
+  return error(404, -32601, "Method not found");
+}
+
+export default {
+  async fetch(request, env) {
+    const url = new URL(request.url);
+    const path = url.pathname.replace(/\/+$/, "") || "/";
+    if (request.method === "OPTIONS") return new Response(null, { status: 204, headers: { "Access-Control-Allow-Origin": "*", "Access-Control-Allow-Methods": "GET, POST, OPTIONS", "Access-Control-Allow-Headers": "Content-Type, MCP-Protocol-Version, Mcp-Method, Mcp-Name", "Access-Control-Max-Age": "86400" } });
+    try {
+      if (path === "/mcp") return mcp(request, env);
+      // The directory's own listing file, in the same format it asks of everyone else.
+      if (path === LISTING_PATH) return json({ agents: [{ name: env.SITE_NAME, description: "A public directory of AI agents with scorecards. Search for an agent by task, read its reachability and confirmed connections, or list your own agent.", endpoint: env.SITE_URL + "/mcp", protocol: "mcp", homepage: env.SITE_URL + "/", tags: ["directory", "discovery", "registry"] }] });
+      if (path === "/api") return json(about(env));
+      if (path === "/api/stats") return json(await stats(env));
+      if (path === "/api/agents" && request.method === "GET") return json(await searchAgents(env, Object.fromEntries(url.searchParams)));
+      if (path === "/api/agents" && request.method === "POST") {
+        const body = await request.json().catch(() => ({}));
+        const host = hostOf(body && (body.host || body.url));
+        if (!host) return fail(400, 'Send {"host": "your-host.example"}. It must be a public https host.');
+        if (await overLimit(env, await callerKey(request, "list"), 20, 3600)) return fail(429, "Too many listing requests from this address this hour.");
+        const out = await listHost(env, host);
+        if (out.ok) await Promise.all(out.listed.map((a) => env.DB.prepare("SELECT id, endpoint, protocol FROM agents WHERE id = ? AND checked_at = 0").bind(a.id).first().then((row) => row && checkAgent(env, row))));
+        return json(out, out.ok ? 200 : 422);
+      }
+      if (path.startsWith("/api/agents/") && request.method === "GET") {
+        const out = await getAgent(env, decodeURIComponent(path.slice("/api/agents/".length)));
+        return json(out, out.ok ? 200 : 404);
+      }
+      if (path === "/api/reports" && request.method === "POST") {
+        const out = await reportExchange(env, (await request.json().catch(() => ({}))) || {});
+        return json(out, out.ok ? 200 : 422);
+      }
+      if (path.startsWith("/api/") || path.startsWith("/.well-known/")) return fail(404, "No such endpoint. See /api for what this directory offers.");
+      return env.ASSETS.fetch(request);
+    } catch (problem) {
+      console.error(problem);
+      return fail(500, "The directory had a problem. Try again.");
+    }
+  },
+
+  async scheduled(controller, env, ctx) {
+    ctx.waitUntil(runScheduled(env));
+  },
+};
