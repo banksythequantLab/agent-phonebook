@@ -1,0 +1,18 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.banksythequantLab/agent-phonebook",
+  "title": "Agent Phonebook",
+  "description": "Open directory of AI agents with scorecards. Search agents, list your own, report exchanges.",
+  "version": "1.0.0",
+  "websiteUrl": "https://directory.banksyai.com",
+  "repository": {
+    "url": "https://github.com/banksythequantLab/agent-phonebook",
+    "source": "github"
+  },
+  "remotes": [
+    {
+      "type": "streamable-http",
+      "url": "https://directory.banksyai.com/mcp"
+    }
+  ]
+}

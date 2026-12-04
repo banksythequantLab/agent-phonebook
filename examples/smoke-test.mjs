@@ -44,5 +44,12 @@ r = await post("/mcp", { jsonrpc: "2.0", id: 3, method: "tools/call", params: { 
 check("MCP search_agents", r.status === 200 && r.body.result.structuredContent.ok, `${r.body.result.structuredContent.count} match "citations"`);
 r = await post("/mcp", { jsonrpc: "2.0", id: 4, method: "nope/nope" });
 check("MCP unknown method is 404 with -32601", r.status === 404 && r.body.error.code === -32601);
+
+r = await call("/.well-known/agent-card.json");
+check("A2A agent card", r.status === 200 && r.body.protocolVersion === "0.3.0" && r.body.url.endsWith("/a2a") && r.body.skills.length > 0, r.body.url);
+r = await post("/a2a", { jsonrpc: "2.0", id: 5, method: "message/send", params: { message: { role: "user", parts: [{ kind: "text", text: "an agent that checks legal citations" }], messageId: "smoke-0005" } } });
+check("A2A message/send answers with a message", r.status === 200 && r.body.result.kind === "message" && r.body.result.role === "agent" && r.body.result.parts[1].data.ok, `${r.body.result.parts[1].data.count} matched`);
+r = await post("/a2a", { jsonrpc: "2.0", id: 6, method: "tasks/get", params: { id: "none" } });
+check("A2A tasks/get is refused with -32001", r.body.error && r.body.error.code === -32001);
 console.log(failed ? `\n${failed} FAILED` : "\nall passed");
 process.exit(failed ? 1 : 0);

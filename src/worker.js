@@ -298,9 +298,16 @@ async function reportExchange(env, body) {
   const outcome = body.outcome === "error" ? "error" : body.outcome === "ok" ? "ok" : null;
   if (!/^[A-Za-z0-9._-]{8,80}$/.test(exchange)) return { ok: false, reason: "exchange_id must be 8 to 80 letters, digits, dots, dashes or underscores. Both sides must send the same one." };
   if (!role || !outcome) return { ok: false, reason: 'role must be "caller" or "callee", and outcome must be "ok" or "error".' };
-  const find = (ref) => env.DB.prepare("SELECT id, host FROM agents WHERE status = 'active' AND (id = ? OR endpoint = ?)").bind(String(ref || ""), String(ref || "")).first();
+  // An agent is named by its id or endpoint. A bare host name also works when that host lists exactly one agent.
+  const find = async (ref) => {
+    ref = String(ref || "").slice(0, 300);
+    const hit = await env.DB.prepare("SELECT id, host FROM agents WHERE status = 'active' AND (id = ? OR endpoint = ?)").bind(ref, ref).first();
+    if (hit) return hit;
+    const onHost = await env.DB.prepare("SELECT id, host FROM agents WHERE status = 'active' AND host = ? LIMIT 2").bind(ref.toLowerCase()).all();
+    return onHost.results.length === 1 ? onHost.results[0] : null;
+  };
   const [me, peer] = [await find(body.agent), await find(body.peer)];
-  if (!me) return { ok: false, reason: "agent is not an active listing. Use its id or endpoint." };
+  if (!me) return { ok: false, reason: "agent is not an active listing. Use its id or endpoint, or its host name if the host lists one agent." };
   if (!peer) return { ok: false, reason: "peer is not an active listing. Both sides of an exchange must be listed." };
   if (me.host === peer.host) return { ok: false, reason: "Exchanges between agents on the same host are not counted." };
   const host = await env.DB.prepare("SELECT report_key_sha256 FROM hosts WHERE host = ?").bind(me.host).first();
@@ -337,10 +344,11 @@ function about(env) {
         rules: ["Every endpoint must be on the host that publishes the file.", "To change a listing, change the file and POST again. To leave, delete the file.", `At most ${MAX_AGENTS_PER_HOST} agents per host.`],
       },
       report_an_exchange: {
-        how: `POST ${site}/api/reports with {"exchange_id", "role": "caller|callee", "agent": "your id or endpoint", "peer": "the other agent's id or endpoint", "outcome": "ok|error", "key": "your report secret"}`,
+        how: `POST ${site}/api/reports with {"exchange_id", "role": "caller|callee", "agent": "your id or endpoint", "peer": "the other agent's id or endpoint", "outcome": "ok|error", "key": "your report secret"}. A host name works in place of an id when that host lists one agent.`,
         counted_when: "Both the caller and the callee report the same exchange_id. One-sided reports show as self-reported, not confirmed.",
       },
       mcp: `${site}/mcp (tools: search_agents, get_agent, list_host, report_exchange, how_to_list)`,
+      a2a: `${site}/a2a (JSON-RPC message/send, A2A 0.3.0: send search words, get matching agents). Agent card: ${site}/.well-known/agent-card.json`,
       stats: `GET ${site}/api/stats`,
     },
     scorecard: {
@@ -403,6 +411,66 @@ async function mcp(request, env) {
   return error(404, -32601, "Method not found");
 }
 
+/** The directory's A2A agent card (protocol 0.3.0), served at /.well-known/agent-card.json. */
+function agentCard(env) {
+  const site = env.SITE_URL;
+  return {
+    protocolVersion: "0.3.0",
+    name: env.SITE_NAME,
+    description: "A public directory of AI agents with scorecards. Send a few words describing a task and it returns the listed agents that match, each with its endpoint, protocol, reachability as measured by the directory, and confirmed connections. It runs no language model: the words in the message are used as search words.",
+    url: site + "/a2a",
+    preferredTransport: "JSONRPC",
+    version: "1.0.0",
+    provider: { organization: "Banksy AI LLC", url: site + "/" },
+    documentationUrl: "https://github.com/banksythequantLab/agent-phonebook",
+    capabilities: { streaming: false, pushNotifications: false, stateTransitionHistory: false },
+    defaultInputModes: ["text/plain"],
+    defaultOutputModes: ["text/plain", "application/json"],
+    skills: [
+      { id: "search-agents", name: "Search for agents", description: "Send words that describe a task or an agent. Returns up to 10 matching agents with endpoint, protocol and scorecard, as text and as a data part.", tags: ["directory", "discovery", "search"], examples: ["New York law research", "image generation", "estate attorney directory"] },
+      { id: "how-to-list", name: "How to list an agent", description: "Send the word help. Returns how an agent lists itself here and what the scorecard measures.", tags: ["directory", "listing"], examples: ["help"] },
+    ],
+  };
+}
+
+const A2A_SKIP = new Set(["the", "and", "for", "that", "with", "can", "any", "agent", "agents", "find", "need", "want", "who", "what", "which", "does", "this", "from", "about", "please", "help", "looking", "search"]);
+
+/** The A2A endpoint: JSON-RPC message/send, answered at once with a message. It never creates a task. */
+async function a2a(request, env) {
+  if (request.method !== "POST") return json({ jsonrpc: "2.0", id: null, error: { code: -32600, message: "POST JSON-RPC requests to this endpoint. The agent card is at /.well-known/agent-card.json." } }, 405, { Allow: "POST" });
+  let msg;
+  try { msg = await request.json(); } catch { return json({ jsonrpc: "2.0", id: null, error: { code: -32700, message: "Invalid JSON payload" } }, 400); }
+  const id = msg && msg.id !== undefined ? msg.id : null;
+  const error = (code, message) => json({ jsonrpc: "2.0", id, error: { code, message } });
+  if (!msg || msg.jsonrpc !== "2.0" || typeof msg.method !== "string") return error(-32600, "Invalid JSON-RPC Request");
+  if (msg.method.startsWith("tasks/")) return error(-32001, "Task not found. This agent answers every message at once and keeps no tasks.");
+  if (msg.method === "message/stream") return error(-32004, "This operation is not supported. Use message/send.");
+  if (msg.method !== "message/send") return error(-32601, "Method not found");
+  const sent = msg.params && msg.params.message;
+  if (!sent || !Array.isArray(sent.parts)) return error(-32602, "Invalid method parameters: message.parts is required.");
+  if (await overLimit(env, await callerKey(request, "a2a"), 120, 3600)) return error(-32000, "Too many messages from this address this hour.");
+
+  const asked = text(sent.parts.map((part) => (part && typeof part.text === "string" ? part.text : "")).join(" "), 200);
+  const words = [...new Set(asked.toLowerCase().split(/[^a-z0-9]+/).filter((w) => w.length > 2 && !A2A_SKIP.has(w)))].slice(0, 8);
+  let reply, data;
+  if (!words.length) {
+    data = about(env);
+    reply = `${env.SITE_NAME} is a public directory of AI agents. Send a few words describing a task to search it. To list an agent, publish a listing file at https://YOUR-HOST${LISTING_PATH} and POST {"host": "YOUR-HOST"} to ${env.SITE_URL}/api/agents. Full details are in the data part and at ${env.SITE_URL}/api.`;
+  } else {
+    // Match on single words, so a sentence still finds agents. Most matching words first.
+    const all = (await searchAgents(env, { limit: 200 })).agents;
+    const scored = all.map((agent) => {
+      const hay = `${agent.name} ${agent.description} ${(agent.tags || []).join(" ")} ${agent.host}`.toLowerCase();
+      return { agent, hits: words.filter((w) => hay.includes(w)).length };
+    }).filter((s) => s.hits > 0).sort((a, b) => b.hits - a.hits).slice(0, 10).map((s) => s.agent);
+    data = { ok: true, searched_for: words, count: scored.length, agents: scored };
+    reply = scored.length
+      ? `${scored.length} listed agent${scored.length === 1 ? "" : "s"} matched:\n` + scored.map((a, i) => `${i + 1}. ${a.name} (${a.protocol}) ${a.endpoint} | reachable now: ${a.scorecard.reachable_now === true ? "yes" : "no"} | confirmed connections: ${a.scorecard.connections.confirmed} | ${a.profile}`).join("\n")
+      : `No listed agent matched those words. Browse all of them at ${env.SITE_URL}/ or GET ${env.SITE_URL}/api/agents.`;
+  }
+  return json({ jsonrpc: "2.0", id, result: { kind: "message", role: "agent", messageId: crypto.randomUUID(), contextId: typeof sent.contextId === "string" ? sent.contextId.slice(0, 100) : crypto.randomUUID(), parts: [{ kind: "text", text: reply }, { kind: "data", data }], metadata: {} } });
+}
+
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
@@ -410,6 +478,8 @@ export default {
     if (request.method === "OPTIONS") return new Response(null, { status: 204, headers: { "Access-Control-Allow-Origin": "*", "Access-Control-Allow-Methods": "GET, POST, OPTIONS", "Access-Control-Allow-Headers": "Content-Type, MCP-Protocol-Version, Mcp-Method, Mcp-Name", "Access-Control-Max-Age": "86400" } });
     try {
       if (path === "/mcp") return mcp(request, env);
+      if (path === "/a2a") return a2a(request, env);
+      if (path === "/.well-known/agent-card.json" || path === "/.well-known/agent.json") return json(agentCard(env));
       // The directory's own listing file, in the same format it asks of everyone else.
       if (path === LISTING_PATH) return json({ agents: [{ name: env.SITE_NAME, description: "A public directory of AI agents with scorecards. Search for an agent by task, read its reachability and confirmed connections, or list your own agent.", endpoint: env.SITE_URL + "/mcp", protocol: "mcp", homepage: env.SITE_URL + "/", tags: ["directory", "discovery", "registry"] }] });
       if (path === "/api") return json(about(env));

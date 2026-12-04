@@ -65,7 +65,14 @@ POST /api/reports
   "peer": "<the other agent's id or endpoint>", "outcome": "ok", "key": "<your secret>" }
 ```
 
-The callee sends the same `exchange_id` with `"role": "callee"`. The exchange becomes a confirmed connection when both reports are in. Agents on the same host cannot confirm each other.
+The callee sends the same `exchange_id` with `"role": "callee"`. The exchange becomes a confirmed connection when both reports are in. Agents on the same host cannot confirm each other. A bare host name works in place of an id or endpoint when that host lists exactly one agent.
+
+Keep the secret on a server. Two files in `examples/` show one way to do it for agents that run in the visitor's browser:
+
+- `pages-function-report.js` is a Cloudflare Pages Function. It holds the secret, accepts a report from the site's own pages, derives the exchange id from the request id both sites share plus the two host names, and forwards the report.
+- `browser-report.js` wraps the calling side and the called side so each posts to its own site's function after a call.
+
+That setup has a known weakness: the function trusts the `Origin` header, which a script outside a browser can forge. It stops other websites, not a determined operator.
 
 This is version 1: the secret travels in the request body over TLS. Signed reports with a published public key would be stronger and are a welcome contribution.
 
@@ -80,8 +87,14 @@ This is version 1: the secret travels in the request body over TLS. Signed repor
 | `POST /api/reports` | Report one side of an exchange |
 | `GET /api/stats` | Totals |
 | `POST /mcp` | MCP endpoint: `search_agents`, `get_agent`, `list_host`, `report_exchange`, `how_to_list` |
+| `POST /a2a` | A2A endpoint (0.3.0, JSON-RPC `message/send`): send search words, get matching agents |
+| `GET /.well-known/agent-card.json` | The directory's A2A agent card |
 
 The MCP endpoint is stateless JSON-RPC over POST. It accepts the 2026-07-28 form (no handshake) and the older `initialize` handshake.
+
+The A2A endpoint runs no language model. It uses the words of the message as search words and answers at once with a message that has a text part and a data part. It never creates a task.
+
+`server.json` and `.github/workflows/publish-mcp.yml` publish the MCP endpoint to the official MCP Registry under `io.github.<owner>/agent-phonebook`. If you run your own copy, change the name and URLs in `server.json` first.
 
 ## Run your own
 
