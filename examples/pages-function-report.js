@@ -7,7 +7,8 @@
 // caller's site and the callee's site both report the same exchange id.
 //
 // Limits of this check: the Origin test stops other websites from posting here, but a script
-// outside a browser can forge that header. The directory caps reports per host per hour.
+// outside a browser can forge that header. The directory caps reports per host per hour, and
+// per visitor per hour using the visitor mark made below.
 
 const DIRECTORY = "https://directory.banksyai.com/api/reports";
 
@@ -41,11 +42,16 @@ export async function onRequestPost({ request, env }) {
   const [caller, callee] = role === "caller" ? [here.host, peer] : [peer, here.host];
   const exchange = "x" + (await sha256Hex(`${requestId}|${caller}|${callee}`)).slice(0, 47);
 
+  // A mark for this visitor: a daily hash keyed with this site's secret, so the directory can count
+  // different visitors and cap what one of them adds, without ever learning an address.
+  const address = request.headers.get("CF-Connecting-IP") || "";
+  const visitor = address ? (await sha256Hex(`${key}|${address}|${new Date().toISOString().slice(0, 10)}`)).slice(0, 32) : undefined;
+
   try {
     const sent = await fetch(DIRECTORY, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ exchange_id: exchange, role, agent: here.host, peer, outcome, key }),
+      body: JSON.stringify({ exchange_id: exchange, role, agent: here.host, peer, outcome, key, visitor }),
     });
     const answer = await sent.json().catch(() => ({}));
     return reply({ ok: answer.ok === true, confirmed: answer.confirmed === true, reason: answer.ok ? undefined : answer.reason }, answer.ok ? 200 : 502);

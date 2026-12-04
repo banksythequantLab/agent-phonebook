@@ -49,6 +49,7 @@ Rules:
 | `reachable_now`, `last_check`, 30-day uptime, average response time | The directory checks each agent itself on a schedule | No |
 | `listed_since`, the host | The listing file | No |
 | `connections.confirmed` | Both the caller and the callee reported the same exchange | Only by two cooperating operators |
+| `connections.visitors` | How many different visitors the confirmed connections came from, when the reporting site sends a visitor mark | Yes by a determined operator, see below |
 | `connections.self_reported_unconfirmed` | One side reported, the other did not | Yes, which is why it is shown separately |
 
 The scorecard does not say whether an agent is good, safe or honest.
@@ -72,7 +73,9 @@ Keep the secret on a server. Two files in `examples/` show one way to do it for 
 - `pages-function-report.js` is a Cloudflare Pages Function. It holds the secret, accepts a report from the site's own pages, derives the exchange id from the request id both sites share plus the two host names, and forwards the report.
 - `browser-report.js` wraps the calling side and the called side so each posts to its own site's function after a call.
 
-That setup has a known weakness: the function trusts the `Origin` header, which a script outside a browser can forge. It stops other websites, not a determined operator.
+That setup has a known weakness: the function trusts the `Origin` header, which a script outside a browser can forge. It stops other websites, not a determined operator. Signing the report would not change that, because the function would sign whatever it is sent.
+
+What the directory does instead is count breadth. The example function sends an optional `visitor` field: a hash of the site's report key, the visitor's address and the UTC date, cut to 32 hex characters. The directory never sees an address, the mark changes every day, and two sites give the same visitor different marks. The directory accepts at most 30 reports an hour from one mark and shows `connections.visitors` next to the confirmed count, so 500 connections from 1 visitor reads differently from 500 connections from 300. An operator who forges requests can also forge marks; the number is a signal, not proof.
 
 This is version 1: the secret travels in the request body over TLS. Signed reports with a published public key would be stronger and are a welcome contribution.
 

@@ -50,6 +50,7 @@ CREATE TABLE IF NOT EXISTS reports (
   peer_id TEXT NOT NULL,               -- the agent on the other side
   outcome TEXT NOT NULL,               -- ok | error
   at INTEGER NOT NULL,
+  visitor TEXT,                        -- optional keyed daily hash from the reporting site; never an address
   PRIMARY KEY (exchange_id, role)
 );
 CREATE INDEX IF NOT EXISTS reports_reporter ON reports(reporter_id);

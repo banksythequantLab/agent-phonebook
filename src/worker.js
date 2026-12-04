@@ -206,16 +206,16 @@ async function scorecards(env) {
   const [checks, confirmed, reported] = await env.DB.batch([
     env.DB.prepare("SELECT agent_id, COUNT(*) AS n, SUM(ok) AS good, CAST(AVG(CASE WHEN ok = 1 THEN ms END) AS INTEGER) AS avg_ms FROM checks WHERE at >= ? GROUP BY agent_id").bind(since),
     env.DB.prepare(
-      "WITH c AS (SELECT a.reporter_id AS caller, b.reporter_id AS callee, (a.outcome = 'ok' AND b.outcome = 'ok') AS good FROM reports a " +
+      "WITH c AS (SELECT a.reporter_id AS caller, b.reporter_id AS callee, (a.outcome = 'ok' AND b.outcome = 'ok') AS good, COALESCE(a.visitor, b.visitor) AS visitor FROM reports a " +
       "JOIN reports b ON b.exchange_id = a.exchange_id AND b.role = 'callee' AND b.reporter_id = a.peer_id AND b.peer_id = a.reporter_id WHERE a.role = 'caller') " +
-      "SELECT agent, COUNT(*) AS n, SUM(good) AS good, COUNT(DISTINCT peer) AS partners, SUM(made) AS made FROM " +
-      "(SELECT caller AS agent, callee AS peer, good, 1 AS made FROM c UNION ALL SELECT callee, caller, good, 0 FROM c) GROUP BY agent"),
+      "SELECT agent, COUNT(*) AS n, SUM(good) AS good, COUNT(DISTINCT peer) AS partners, SUM(made) AS made, COUNT(DISTINCT visitor) AS visitors FROM " +
+      "(SELECT caller AS agent, callee AS peer, good, 1 AS made, visitor FROM c UNION ALL SELECT callee, caller, good, 0, visitor FROM c) GROUP BY agent"),
     env.DB.prepare("SELECT reporter_id, COUNT(*) AS n FROM reports GROUP BY reporter_id"),
   ]);
   const cards = new Map();
   const card = (id) => cards.get(id) || cards.set(id, {
     checks: { window_days: UPTIME_WINDOW_S / 86400, total: 0, ok: 0, uptime_percent: null, average_ms: null },
-    connections: { confirmed: 0, confirmed_ok: 0, calls_made: 0, calls_received: 0, partners: 0, self_reported_unconfirmed: 0 },
+    connections: { confirmed: 0, confirmed_ok: 0, calls_made: 0, calls_received: 0, partners: 0, visitors: 0, self_reported_unconfirmed: 0 },
   }).get(id);
   for (const r of checks.results) {
     const c = card(r.agent_id).checks;
@@ -224,7 +224,7 @@ async function scorecards(env) {
   }
   for (const r of confirmed.results) {
     const c = card(r.agent).connections;
-    c.confirmed = r.n; c.confirmed_ok = r.good || 0; c.partners = r.partners; c.calls_made = r.made || 0; c.calls_received = r.n - (r.made || 0);
+    c.confirmed = r.n; c.confirmed_ok = r.good || 0; c.partners = r.partners; c.visitors = r.visitors || 0; c.calls_made = r.made || 0; c.calls_received = r.n - (r.made || 0);
   }
   for (const r of reported.results) {
     const c = card(r.reporter_id).connections;
@@ -234,7 +234,7 @@ async function scorecards(env) {
 }
 
 const publicAgent = (row, cards, site) => {
-  const card = cards.get(row.id) || { checks: { window_days: 30, total: 0, ok: 0, uptime_percent: null, average_ms: null }, connections: { confirmed: 0, confirmed_ok: 0, calls_made: 0, calls_received: 0, partners: 0, self_reported_unconfirmed: 0 } };
+  const card = cards.get(row.id) || { checks: { window_days: 30, total: 0, ok: 0, uptime_percent: null, average_ms: null }, connections: { confirmed: 0, confirmed_ok: 0, calls_made: 0, calls_received: 0, partners: 0, visitors: 0, self_reported_unconfirmed: 0 } };
   return {
     id: row.id, name: row.name, description: row.description, endpoint: row.endpoint, protocol: row.protocol,
     homepage: row.homepage, tags: JSON.parse(row.tags || "[]"), contact: row.contact, host: row.host,
@@ -314,7 +314,11 @@ async function reportExchange(env, body) {
   if (!host || !host.report_key_sha256) return { ok: false, reason: `${me.host} has no report_key_sha256 in its listing file, so it cannot report yet.` };
   if ((await sha256Hex(String(body.key || ""))) !== host.report_key_sha256) return { ok: false, reason: "The report key does not match the hash in the listing file." };
   if (await overLimit(env, "report:" + me.host, 600, 3600)) return { ok: false, reason: "This host has reported too many exchanges this hour." };
-  const done = await env.DB.prepare("INSERT OR IGNORE INTO reports (exchange_id, role, reporter_id, peer_id, outcome, at) VALUES (?, ?, ?, ?, ?, ?)").bind(exchange, role, me.id, peer.id, outcome, now()).run();
+  // Optional: a mark the reporting site makes for the visitor whose browser ran the exchange (a keyed daily hash the
+  // directory cannot reverse). It caps what one visitor can add, and lets the scorecard count different visitors.
+  const visitor = /^[a-f0-9]{16,64}$/.test(String(body.visitor || "")) ? String(body.visitor) : null;
+  if (visitor && await overLimit(env, "visitor:" + me.host + ":" + visitor, 30, 3600)) return { ok: false, reason: "Too many exchanges reported for one visitor this hour." };
+  const done = await env.DB.prepare("INSERT OR IGNORE INTO reports (exchange_id, role, reporter_id, peer_id, outcome, at, visitor) VALUES (?, ?, ?, ?, ?, ?, ?)").bind(exchange, role, me.id, peer.id, outcome, now(), visitor).run();
   const other = await env.DB.prepare("SELECT 1 FROM reports WHERE exchange_id = ? AND role != ? AND reporter_id = ? AND peer_id = ?").bind(exchange, role, peer.id, me.id).first();
   return { ok: true, recorded: done.meta.changes > 0, confirmed: !!other, note: other ? "Both sides have reported this exchange. It counts as a confirmed connection." : "Recorded. It becomes a confirmed connection when the other agent reports the same exchange_id." };
 }
@@ -346,6 +350,7 @@ function about(env) {
       report_an_exchange: {
         how: `POST ${site}/api/reports with {"exchange_id", "role": "caller|callee", "agent": "your id or endpoint", "peer": "the other agent's id or endpoint", "outcome": "ok|error", "key": "your report secret"}. A host name works in place of an id when that host lists one agent.`,
         counted_when: "Both the caller and the callee report the same exchange_id. One-sided reports show as self-reported, not confirmed.",
+        visitor: "Optional \"visitor\": 16 to 64 hex characters, a keyed daily hash your site makes for the person whose browser ran the exchange. Never send an address. The scorecard counts how many different visitors an agent's confirmed connections came from, and one visitor can add at most 30 reports an hour.",
       },
       mcp: `${site}/mcp (tools: search_agents, get_agent, list_host, report_exchange, how_to_list)`,
       a2a: `${site}/a2a (JSON-RPC message/send, A2A 0.3.0: send search words, get matching agents). Agent card: ${site}/.well-known/agent-card.json`,
@@ -353,7 +358,7 @@ function about(env) {
     },
     scorecard: {
       measured_by_the_directory: ["reachable_now", "last_check", "checks (30-day uptime and average response time)", "listed_since"],
-      reported_by_agents: ["connections.confirmed (both sides reported)", "connections.self_reported_unconfirmed (one side only)"],
+      reported_by_agents: ["connections.confirmed (both sides reported)", "connections.visitors (different visitor marks among them)", "connections.self_reported_unconfirmed (one side only)"],
     },
     source: "https://github.com/banksythequantLab/agent-phonebook (MIT)",
   };
