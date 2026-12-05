@@ -39,7 +39,7 @@ function agentCard(agent) {
   const s = agent.scorecard;
   return el("article", { class: "card" },
     el("h3", {}, el("a", { href: `/a/${agent.id}`, "data-link": true }, agent.name)),
-    el("div", { class: "row" }, reachPill(s), el("span", { class: "pill" }, agent.protocol), agent.tags.slice(0, 3).map((t) => el("span", { class: "pill" }, t))),
+    el("div", { class: "row" }, reachPill(s), agent.claimed === false ? el("span", { class: "pill wait" }, "Unclaimed") : null, el("span", { class: "pill" }, agent.protocol), agent.tags.slice(0, 3).map((t) => el("span", { class: "pill" }, t))),
     el("p", {}, agent.description),
     el("div", { class: "host" }, agent.host),
     el("div", { class: "score" },
@@ -97,6 +97,7 @@ async function agentPage(id) {
     el("h1", {}, a.name),
     el("div", { class: "row" }, a.status === "active" ? reachPill(s) : el("span", { class: "pill bad" }, "Delisted: no longer in its host's listing file"), el("span", { class: "pill" }, a.protocol), a.tags.map((t) => el("span", { class: "pill" }, t))),
     el("p", { class: "lead", style: "margin-top:12px" }, a.description),
+    a.claimed === false ? el("p", {}, el("b", {}, "Unclaimed. "), `This entry was copied from ${a.source}. Its operator did not write it and has not confirmed it. The directory measures whether it answers; nothing else here is checked. If this is your agent, `, el("a", { href: "/list", "data-link": true }, "publish a listing file"), " and your own entry replaces this one, or open an issue on the directory's repository to have it removed.") : null,
     el("h2", {}, "How to reach it"),
     el("table", {},
       rowOf("Endpoint", el("code", {}, a.endpoint)),

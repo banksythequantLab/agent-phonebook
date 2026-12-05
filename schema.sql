@@ -19,7 +19,9 @@ CREATE TABLE IF NOT EXISTS agents (
   checked_at INTEGER NOT NULL DEFAULT 0,
   last_ok INTEGER NOT NULL DEFAULT 0,  -- 1 when the last check succeeded
   last_status INTEGER,                 -- HTTP status of the last check, or 0 for no answer
-  last_ms INTEGER
+  last_ms INTEGER,
+  claimed INTEGER NOT NULL DEFAULT 1,  -- 0 when the entry was copied from a public list, not published by its host
+  source TEXT                          -- for an unclaimed entry: the name of the list it came from
 );
 CREATE INDEX IF NOT EXISTS agents_host ON agents(host);
 CREATE INDEX IF NOT EXISTS agents_checked ON agents(status, checked_at);
