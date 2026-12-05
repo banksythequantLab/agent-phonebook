@@ -1,0 +1,36 @@
+# Publishes one of the other servers this publisher runs (listings/<name>/server.json) to the
+# official MCP Registry, under the same io.github.<owner>/* namespace as the phonebook itself.
+# Run it by hand from the Actions tab and give the folder name, such as lex-ny.
+name: Publish a listing to MCP Registry
+
+on:
+  workflow_dispatch:
+    inputs:
+      listing:
+        description: "Folder under listings/"
+        required: true
+        default: "lex-ny"
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write # required for OIDC authentication
+      contents: read
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v5
+
+      - name: Install mcp-publisher
+        run: |
+          curl -L "https://github.com/modelcontextprotocol/registry/releases/latest/download/mcp-publisher_$(uname -s | tr '[:upper:]' '[:lower:]')_$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/').tar.gz" | tar xz mcp-publisher
+
+      - name: Authenticate to MCP Registry
+        run: ./mcp-publisher login github-oidc
+
+      - name: Publish the listing
+        env:
+          LISTING: ${{ inputs.listing }}
+        run: |
+          case "$LISTING" in *[!a-z0-9-]*|"") echo "Bad listing name"; exit 1;; esac
+          cd "listings/$LISTING" && ../../mcp-publisher publish
