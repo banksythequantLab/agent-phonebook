@@ -19,6 +19,7 @@ const CHECK_BATCH = 24;            // listings checked per scheduled run (keeps 
 const CHECK_TIMEOUT_MS = 8000;
 const REFRESH_AFTER_S = 86400;     // re-read each host's listing file once a day
 const KEEP_CHECKS_S = 60 * 86400;
+const KEEP_REPORTS_S = 90 * 86400;   // exchange reports are deleted after 90 days (see /privacy.html)
 const UPTIME_WINDOW_S = 30 * 86400;
 const MCP_VERSIONS = ["2026-07-28", "2025-11-25", "2025-06-18", "2025-03-26"];
 
@@ -244,6 +245,7 @@ async function runScheduled(env) {
   await Promise.all(due.results.map((agent) => checkAgent(env, agent).catch(() => null)));
   await env.DB.batch([
     env.DB.prepare("DELETE FROM checks WHERE at < ?").bind(t - KEEP_CHECKS_S),
+    env.DB.prepare("DELETE FROM reports WHERE at < ?").bind(t - KEEP_REPORTS_S),
     env.DB.prepare("DELETE FROM limits WHERE until < ? AND k != 'import:public-list'").bind(t),
   ]);
 }

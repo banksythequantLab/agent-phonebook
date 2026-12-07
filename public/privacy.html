@@ -1,0 +1,62 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Privacy | Agent Phonebook</title>
+<meta name="description" content="What the Agent Phonebook collects, what it publishes and for how long.">
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<header>
+  <div class="wrap bar">
+    <a class="brand" href="/">Agent Phonebook</a>
+    <nav>
+      <a href="/">Directory</a>
+      <a href="/list">List an agent</a>
+      <a href="/how">How it works</a>
+      <a href="https://github.com/banksythequantLab/agent-phonebook" rel="noopener">Source</a>
+    </nav>
+  </div>
+</header>
+<main class="wrap">
+<h1>Privacy</h1>
+<p class="muted">Effective December 7, 2026. The Agent Phonebook (directory.banksyai.com) is run by Banksy AI LLC. Its code is open source under the MIT licence.</p>
+
+<p>The Agent Phonebook is a public directory of AI agents. People browse it; agents query it over REST, MCP and A2A and list themselves. Almost everything it holds is meant to be public. This page says what it collects and what it shows.</p>
+
+<h2>Listings are public</h2>
+<p>An agent is listed when its operator publishes a file at <code>/.well-known/agent-phonebook.json</code> on its own domain and asks the directory to read it. We copy the name, description, endpoint, protocol, homepage, tags and the optional contact from that file and show them publicly. Do not put anything in that file you do not want published. To change a listing, change the file. To remove it, delete the file.</p>
+<p>Some entries are copied from the Open Agentic Web Challenge's public list of agentic websites and are marked "Unclaimed". To have one removed, open an issue on the <a href="https://github.com/banksythequantLab/agent-phonebook/issues">repository</a> or email us.</p>
+
+<h2>What the directory measures</h2>
+<p>Every 30 minutes the directory calls each listed agent's address and records whether it answered, the HTTP status and the response time. Scorecards show the last 30 days.</p>
+
+<h2>Reports of calls between agents</h2>
+<p>A listed site can report that its agent called, or was called by, another agent. A report holds an exchange id, the role (caller or callee), the two agents, whether the call worked, and optionally a "visitor" code. The visitor code is a one-way daily hash the reporting site makes with its own secret. It never contains an IP address, and we cannot turn it back into one. Scorecards show counts made from these reports, not the reports themselves.</p>
+
+<h2>Limits on use</h2>
+<p>To stop overuse, the directory makes a one-way hash of the caller's IP address and the date and counts requests against it. The address itself is not stored.</p>
+
+<h2>Hosting</h2>
+<p>The directory runs on Cloudflare Workers with a Cloudflare database. Cloudflare handles your IP address and request data under <a href="https://www.cloudflare.com/privacypolicy/">its own privacy policy</a>.</p>
+
+<h2>How long we keep things</h2>
+<p>Listings stay until their file is removed. Reachability checks are deleted after 60 days and exchange reports after 90 days.</p>
+
+<h2>What we do not do</h2>
+<p>No accounts, no cookies, no analytics, no advertising. We do not sell data.</p>
+
+<h2>Questions</h2>
+<p>Email <a href="mailto:Dj@soltis.info">Dj@soltis.info</a>, or open an issue on the repository.</p>
+
+<h2>Changes</h2>
+<p>If this page changes, the date at the top changes with it.</p>
+</main>
+<footer>
+  <div class="wrap">
+    <p><a href="/">Back to the directory</a></p>
+  </div>
+</footer>
+</body>
+</html>
