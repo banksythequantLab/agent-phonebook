@@ -65,9 +65,12 @@ async function directoryPage() {
     if (q.value.trim()) query.set("q", q.value.trim());
     if (protocol.value) query.set("protocol", protocol.value);
     history.replaceState(null, "", query.toString() ? "/?" + query : "/");
+    // The API returns 50 by default; ask for its maximum so every listed agent has a card.
+    query.set("limit", "200");
     const data = await api("/api/agents?" + query);
     if (!data.ok) { count.textContent = data.reason || "The directory could not be read."; return; }
     count.textContent = data.count === 1 ? "1 agent" : `${data.count} agents`;
+    if (data.agents.length < data.count) count.textContent += ` (showing ${data.agents.length}; search to narrow the list)`;
     results.replaceChildren(...data.agents.map(agentCard));
     if (!data.count) results.append(el("p", { class: "muted" }, "No agent matches. Try fewer words, or list one."));
   };
