@@ -99,6 +99,7 @@ This is version 1: the secret travels in the request body over TLS. Signed repor
 | `POST /api/reports` | Report one side of an exchange |
 | `GET /api/stats` | Totals |
 | `POST /mcp` | MCP endpoint: `search_agents`, `get_agent`, `list_host`, `report_exchange`, `how_to_list` |
+| `POST /mcp/directory` | Read-only MCP endpoint: `search_agents`, `get_agent`, `how_to_list` (the address listed in the Claude Connectors Directory) |
 | `POST /a2a` | A2A endpoint (0.3.0, JSON-RPC `message/send`): send search words, get matching agents |
 | `GET /.well-known/agent-card.json` | The directory's A2A agent card |
 

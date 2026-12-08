@@ -568,7 +568,12 @@ async function callTool(env, request, name, args) {
 }
 
 /** The MCP endpoint: JSON-RPC over POST, no session. Accepts the stateless 2026-07-28 form and the older initialize handshake. */
-async function mcp(request, env) {
+// Read-only tools: the set offered at /mcp/directory (the address listed in the Claude Connectors
+// Directory), which must not publish entries. /mcp keeps every tool, including list_host and
+// report_exchange.
+const READ_ONLY_TOOLS = new Set(["search_agents", "get_agent", "how_to_list"]);
+
+async function mcp(request, env, readOnly = false) {
   if (request.method !== "POST") return json({ jsonrpc: "2.0", id: null, error: { code: -32600, message: "POST JSON-RPC requests to this endpoint." } }, 405, { Allow: "POST" });
   let msg;
   try { msg = await request.json(); } catch { return json({ jsonrpc: "2.0", id: null, error: { code: -32700, message: "Parse error" } }, 400); }
@@ -581,11 +586,12 @@ async function mcp(request, env) {
   const params = msg.params || {};
   if (msg.method === "initialize") {
     const asked = params.protocolVersion;
-    return result({ protocolVersion: MCP_VERSIONS.includes(asked) ? asked : "2025-11-25", capabilities: { tools: {} }, serverInfo, instructions: "A directory of AI agents. Use search_agents to find an agent for a task, and how_to_list to add one." });
+    return result({ protocolVersion: MCP_VERSIONS.includes(asked) ? asked : "2025-11-25", capabilities: { tools: {} }, serverInfo, instructions: readOnly ? "A public directory of AI agents with scorecards. This address has read-only tools." : "A directory of AI agents. Use search_agents to find an agent for a task, and how_to_list to add one." });
   }
   if (msg.method === "ping") return result({});
-  if (msg.method === "tools/list") return result({ tools: MCP_TOOLS });
+  if (msg.method === "tools/list") return result({ tools: readOnly ? MCP_TOOLS.filter((t) => READ_ONLY_TOOLS.has(t.name)) : MCP_TOOLS });
   if (msg.method === "tools/call") {
+    if (readOnly && !READ_ONLY_TOOLS.has(params.name)) return error(400, -32602, `Unknown tool: ${params.name}`);
     const out = await callTool(env, request, params.name, params.arguments || {});
     if (!out) return error(400, -32602, `Unknown tool: ${params.name}`);
     return result({ content: [{ type: "text", text: JSON.stringify(out) }], structuredContent: out, isError: out.ok === false });
@@ -660,6 +666,7 @@ export default {
     if (request.method === "OPTIONS") return new Response(null, { status: 204, headers: { "Access-Control-Allow-Origin": "*", "Access-Control-Allow-Methods": "GET, POST, OPTIONS", "Access-Control-Allow-Headers": "Content-Type, MCP-Protocol-Version, Mcp-Method, Mcp-Name", "Access-Control-Max-Age": "86400" } });
     try {
       if (path === "/mcp") return mcp(request, env);
+      if (path === "/mcp/directory") return mcp(request, env, true);
       if (path === "/a2a") return a2a(request, env);
       if (path === "/.well-known/agent-card.json" || path === "/.well-known/agent.json") return json(agentCard(env));
       // The directory's own listing file, in the same format it asks of everyone else.

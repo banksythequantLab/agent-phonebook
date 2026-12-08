@@ -8,7 +8,7 @@
     "directory": "./public",
     "binding": "ASSETS",
     "not_found_handling": "single-page-application",
-    "run_worker_first": ["/api", "/api/*", "/mcp", "/a2a", "/.well-known/*"]
+    "run_worker_first": ["/api", "/api/*", "/mcp", "/mcp/*", "/a2a", "/.well-known/*"]
   },
   "d1_databases": [
     { "binding": "DB", "database_name": "agent-phonebook", "database_id": "db93c05f-be34-4dc8-829b-305f24ce111b" }
