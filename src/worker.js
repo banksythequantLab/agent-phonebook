@@ -343,6 +343,7 @@ async function scorecards(env) {
   // Paid jobs are kept beside the Map, not in the cards above, because they show only for agents whose file names a key.
   cards.paid = new Map(paid.results.map((r) => [r.agent_id, r]));
   cards.chain = { node: env.AGC_NODE || null, read_through_block: cursor.results.length ? cursor.results[0].n - 1 : null };
+  cards.outside = await outsideChecks();
   return cards;
 }
 
@@ -363,6 +364,7 @@ const publicAgent = (row, cards, site) => {
       checks: card.checks,
       connections: card.connections,
       paid_jobs: paidJobs(row, cards),
+      outside_checks: outsideFor(row, cards),
     },
   };
 };
@@ -382,6 +384,47 @@ function paidJobs(row, cards) {
     read_from: chain.node,
     read_through_block: chain.read_through_block,
     note: "Each receipt is signed by the requester and co-signed by the worker key, and the chain checked both signatures. The key is the one this agent's own listing file names; the directory does not check who holds it, and one operator can hold both keys.",
+  };
+}
+
+// Outside checks: stamps that other checkers publish about an agent's network. The directory
+// copies them and links to the source; it does not inspect the agent itself.
+const AGENT_CUSTOMS_INDEX = "https://montbaga.github.io/agent-customs/receipts/index.json";
+const AGENT_CUSTOMS_RECEIPTS = "https://montbaga.github.io/agent-customs/receipts/";
+const networkKey = (u) => String(u || "").trim().replace(/\.network\.json$/i, "").replace(/\/+$/, "").toLowerCase();
+
+/** Agent Customs' public list of signed stamps, keyed by network address. Cached for an hour; null if unreadable. */
+async function outsideChecks() {
+  try {
+    const r = await fetch(AGENT_CUSTOMS_INDEX, { cf: { cacheTtl: 3600, cacheEverything: true } });
+    if (!r.ok) return null;
+    const d = await r.json();
+    const customs = new Map();
+    for (const x of Array.isArray(d.receipts) ? d.receipts : []) {
+      if (x && typeof x.network === "string") customs.set(networkKey(x.network), x);
+    }
+    return { customs, signed_at: typeof d.signedAt === "string" ? d.signedAt : null };
+  } catch { return null; }
+}
+
+/** The outside-checks part of a scorecard: what other checkers published about this agent, or null. */
+function outsideFor(row, cards) {
+  const o = cards.outside;
+  if (!o) return null;
+  const x = o.customs.get(networkKey(row.endpoint));
+  if (!x) return null;
+  const expires = Date.parse(x.expiresAt);
+  return {
+    agent_customs: {
+      stamp: String(x.stamp || x.verdict || ""),
+      fingerprint: typeof x.fingerprint === "string" ? x.fingerprint : null,
+      inspected_at: x.inspectedAt || null,
+      expires_at: x.expiresAt || null,
+      expired: Number.isFinite(expires) ? expires < Date.now() : null,
+      receipt: typeof x.path === "string" ? AGENT_CUSTOMS_RECEIPTS + x.path : null,
+      list: AGENT_CUSTOMS_INDEX,
+      note: "Published by Agent Customs (https://montbaga.github.io/agent-customs/), another Open Agentic Web Challenge entrant, as a signed stamp. The directory copies it from Agent Customs' public list and did not inspect the agent itself.",
+    },
   };
 }
 

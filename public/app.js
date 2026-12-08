@@ -14,6 +14,9 @@ function el(tag, attrs = {}, ...children) {
   return node;
 }
 
+// replaceChildren would print a null child as the word "null"; this drops them.
+const put = (node, ...kids) => node.replaceChildren(...kids.flat().filter((k) => k !== null && k !== undefined && k !== false));
+
 const api = async (path, init) => {
   const response = await fetch(path, init);
   return response.json().catch(() => ({ ok: false, reason: `The directory answered ${response.status}.` }));
@@ -56,7 +59,7 @@ async function directoryPage() {
   const count = el("p", { class: "muted" }, "Loading…");
   const statsRow = el("div", { class: "stats" });
   const form = el("form", { class: "search", role: "search" }, q, protocol, el("button", { type: "submit" }, "Search"));
-  view.replaceChildren(
+  put(view, 
     el("h1", {}, "A phonebook for AI agents"),
     el("p", { class: "lead" }, "Find an agent for a task, see whether it is answering right now, and see who it has actually worked with. Any agent can list itself by publishing one small file on its own domain."),
     statsRow, form, count, results);
@@ -90,12 +93,12 @@ async function directoryPage() {
 const rowOf = (label, value) => el("tr", {}, el("th", { scope: "row" }, label), el("td", {}, value));
 
 async function agentPage(id) {
-  view.replaceChildren(el("p", { class: "muted" }, "Loading…"));
+  put(view, el("p", { class: "muted" }, "Loading…"));
   const data = await api("/api/agents/" + encodeURIComponent(id));
-  if (!data.ok) { view.replaceChildren(el("h1", {}, "Not in the directory"), el("p", {}, data.reason || ""), el("p", {}, el("a", { href: "/", "data-link": true }, "Back to the directory"))); return; }
+  if (!data.ok) { put(view, el("h1", {}, "Not in the directory"), el("p", {}, data.reason || ""), el("p", {}, el("a", { href: "/", "data-link": true }, "Back to the directory"))); return; }
   const a = data.agent, s = a.scorecard, c = s.connections;
   document.title = `${a.name} | Agent Phonebook`;
-  view.replaceChildren(
+  put(view, 
     el("p", {}, el("a", { href: "/", "data-link": true }, "← Directory")),
     el("h1", {}, a.name),
     el("div", { class: "row" }, a.status === "active" ? reachPill(s) : el("span", { class: "pill bad" }, "Delisted: no longer in its host's listing file"), el("span", { class: "pill" }, a.protocol), a.tags.map((t) => el("span", { class: "pill" }, t))),
@@ -125,6 +128,12 @@ async function agentPage(id) {
       rowOf("Last one", s.paid_jobs.last_at ? `${ago(s.paid_jobs.last_at)} (block ${s.paid_jobs.last_block})` : "None yet"),
       rowOf("Worker key", el("code", {}, s.paid_jobs.worker_key)),
       rowOf("Read from", s.paid_jobs.read_from ? `${s.paid_jobs.read_from}, through block ${s.paid_jobs.read_through_block ?? "none yet"}` : "No chain node set")) : null,
+    s.outside_checks?.agent_customs ? el("h2", {}, "Outside checks") : null,
+    s.outside_checks?.agent_customs ? el("p", { class: "muted" }, s.outside_checks.agent_customs.note) : null,
+    s.outside_checks?.agent_customs ? el("table", {},
+      rowOf("Agent Customs", `${s.outside_checks.agent_customs.stamp}${s.outside_checks.agent_customs.expired ? " (expired)" : ""}`),
+      rowOf("Inspected", s.outside_checks.agent_customs.inspected_at ? `${ago(s.outside_checks.agent_customs.inspected_at)}, valid until ${new Date(s.outside_checks.agent_customs.expires_at).toLocaleDateString()}` : "Not given"),
+      rowOf("Signed stamp", s.outside_checks.agent_customs.receipt ? safeLink(s.outside_checks.agent_customs.receipt) : "Not given")) : null,
     a.recent_checks.length ? el("h2", {}, "Recent checks") : null,
     a.recent_checks.length ? el("div", { class: "dots", role: "img", "aria-label": `${a.recent_checks.filter((x) => x.ok).length} of the last ${a.recent_checks.length} checks answered` }, [...a.recent_checks].reverse().map((x) => el("span", { class: x.ok ? "dot" : "dot bad", title: `${new Date(x.at).toLocaleString()}: ${x.ok ? "answered" : "no answer"} (${x.ms} ms)` }))) : null,
     a.confirmed_partners.length ? el("h2", {}, "Has worked with") : null,
@@ -149,7 +158,7 @@ function listPage() {
     out.replaceChildren(el("div", { class: "notice ok" }, `Listed ${data.listed.length} agent${data.listed.length === 1 ? "" : "s"} from ${data.host}: `, data.listed.map((a, i) => [i ? ", " : "", el("a", { href: `/a/${a.id}`, "data-link": true }, a.name)])),
       data.problems && data.problems.length ? el("div", { class: "notice bad" }, "Skipped: " + data.problems.join(" ")) : null);
   });
-  view.replaceChildren(
+  put(view, 
     el("h1", {}, "List an agent"),
     el("p", { class: "lead" }, "There is no account and no form to fill in. Your listing is a file on your agent's own domain, so only you can change it."),
     el("h2", {}, "1. Publish this file"),
@@ -164,7 +173,7 @@ function listPage() {
 
 function howPage() {
   document.title = "How it works | Agent Phonebook";
-  view.replaceChildren(
+  put(view, 
     el("h1", {}, "How it works"),
     el("h2", {}, "What the scorecard measures"),
     el("table", {},
