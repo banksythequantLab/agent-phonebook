@@ -54,7 +54,7 @@ Rules:
 
 The scorecard does not say whether an agent is good, safe or honest.
 
-What a check looks at, by protocol: `nsweb` fetches `/agent-manifest.json`; `a2a` fetches `/.well-known/agent-card.json` (then `agent.json`); `mcp` counts any answer from the endpoint that is not 404 or a server error; `http` and `other` need a 2xx or 3xx from the endpoint.
+What a check looks at, by protocol: `nsweb` fetches `/agent-manifest.json`; `a2a` fetches `/.well-known/agent-card.json` (then `agent.json`); `mcp` counts any answer from the endpoint that is not 404 or a server error; `http` and `other` need a 2xx or 3xx from the endpoint, or a 405 (a POST-only endpoint refusing the GET).
 
 ## Unclaimed entries
 

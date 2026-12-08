@@ -196,7 +196,8 @@ function checkPlan(agent) {
   if (agent.protocol === "a2a") return { urls: [origin + "/.well-known/agent-card.json", origin + "/.well-known/agent.json"], ok: (s) => s === 200 };
   // An MCP endpoint usually refuses a plain GET (400, 401 or 405). Any answer that is not "missing" or a server error means it is there.
   if (agent.protocol === "mcp") return { urls: [agent.endpoint], ok: (s) => s > 0 && s < 500 && s !== 404 };
-  return { urls: [agent.endpoint], ok: (s) => s >= 200 && s < 400 };
+  // A POST-only service answers a plain GET with 405 (method not allowed): it is there.
+  return { urls: [agent.endpoint], ok: (s) => (s >= 200 && s < 400) || s === 405 };
 }
 
 /** Check one agent once and store the result. */
