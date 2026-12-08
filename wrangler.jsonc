@@ -22,6 +22,8 @@
     // Optional: a public Markdown table of agentic websites to copy in as unclaimed entries.
     "PUBLIC_LIST_URL": "https://raw.githubusercontent.com/cognizant-ai-labs/agentic-web/main/docs/agentic_websites.md",
     "PUBLIC_LIST_NAME": "the Open Agentic Web Challenge list of agentic websites",
-    "PUBLIC_LIST_TAG": "open-agentic-web"
+    "PUBLIC_LIST_TAG": "open-agentic-web",
+    // Optional: an Agent Coin node to read work receipts from (paid jobs on the scorecard). Remove to turn off.
+    "AGC_NODE": "https://chain.banksyai.com"
   }
 }

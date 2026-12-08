@@ -21,6 +21,13 @@ const REFRESH_AFTER_S = 86400;     // re-read each host's listing file once a da
 const KEEP_CHECKS_S = 60 * 86400;
 const KEEP_REPORTS_S = 90 * 86400;   // exchange reports are deleted after 90 days (see /privacy-policy)
 const UPTIME_WINDOW_S = 30 * 86400;
+// Paid jobs: work receipts read from an Agent Coin node (env.AGC_NODE). A receipt is signed by the
+// requester and co-signed by the worker, and names the job, the service and the fee the requester paid.
+const AGC_CONFIRMATIONS = 6;       // read only blocks at least this deep, so a short reorganisation adds nothing that later vanishes
+const AGC_PAGES_PER_RUN = 5;       // 200 blocks a page; with the checks above a run stays under 50 subrequests
+const AGC_CURSOR = "agc:next-height"; // kept in the limits table; its far-off "until" keeps the trim from deleting it
+const AGC_COIN = 1e8;              // motes per AGC
+const HEX64 = /^[a-f0-9]{64}$/;
 const MCP_VERSIONS = ["2026-07-28", "2025-11-25", "2025-06-18", "2025-03-26"];
 
 const now = () => Math.floor(Date.now() / 1000);
@@ -94,7 +101,10 @@ async function readListingFile(host) {
     if (endpoint.hostname.toLowerCase() !== host) { problems.push(`"${name}": its endpoint is on ${endpoint.hostname}, not on ${host}.`); continue; }
     const homepage = publicUrl(entry.homepage);
     const tags = Array.isArray(entry.tags) ? [...new Set(entry.tags.map((t) => text(t, 30).toLowerCase()).filter(Boolean))].slice(0, 8) : [];
-    agents.push({ id: slug(host, name), host, name, description, endpoint: endpoint.href, protocol, homepage: homepage ? homepage.href : null, tags, contact: text(entry.contact, 120) || null });
+    // Optional: the Agent Coin public key this agent co-signs work receipts with (64 hex characters).
+    const agcWorker = String(entry.agc_worker || "").trim().toLowerCase();
+    if (entry.agc_worker && !HEX64.test(agcWorker)) problems.push(`"${name}": agc_worker must be a 64-character hex public key; ignored.`);
+    agents.push({ id: slug(host, name), host, name, description, endpoint: endpoint.href, protocol, homepage: homepage ? homepage.href : null, tags, contact: text(entry.contact, 120) || null, agcWorker: HEX64.test(agcWorker) ? agcWorker : null });
   }
   if (!agents.length) return { ok: false, reason: "No valid agent in the listing file. " + problems.join(" ") };
   const reportKey = /^[a-f0-9]{64}$/.test(String(file.report_key_sha256 || "")) ? file.report_key_sha256 : null;
@@ -137,9 +147,9 @@ async function listHost(env, host) {
     // A renamed agent keeps its endpoint: drop the old row so the endpoint stays unique.
     statements.push(env.DB.prepare("DELETE FROM agents WHERE endpoint = ? AND id != ?").bind(a.endpoint, a.id));
     statements.push(env.DB.prepare(
-      "INSERT INTO agents (id, host, name, description, endpoint, protocol, homepage, tags, contact, status, listed_at, refreshed_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?) " +
-      "ON CONFLICT(id) DO UPDATE SET name = excluded.name, description = excluded.description, endpoint = excluded.endpoint, protocol = excluded.protocol, homepage = excluded.homepage, tags = excluded.tags, contact = excluded.contact, status = 'active', refreshed_at = excluded.refreshed_at"
-    ).bind(a.id, a.host, a.name, a.description, a.endpoint, a.protocol, a.homepage, JSON.stringify(a.tags), a.contact, t, t));
+      "INSERT INTO agents (id, host, name, description, endpoint, protocol, homepage, tags, contact, agc_worker, status, listed_at, refreshed_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?) " +
+      "ON CONFLICT(id) DO UPDATE SET name = excluded.name, description = excluded.description, endpoint = excluded.endpoint, protocol = excluded.protocol, homepage = excluded.homepage, tags = excluded.tags, contact = excluded.contact, agc_worker = excluded.agc_worker, status = 'active', refreshed_at = excluded.refreshed_at"
+    ).bind(a.id, a.host, a.name, a.description, a.endpoint, a.protocol, a.homepage, JSON.stringify(a.tags), a.contact, a.agcWorker, t, t));
   }
   // Anything this host listed before that is no longer in its file is delisted.
   const keep = file.agents.map((a) => a.id);
@@ -223,6 +233,51 @@ async function checkAgent(env, agent) {
   return { ok, status, ms };
 }
 
+/**
+ * Read new blocks from the Agent Coin node named in env.AGC_NODE and keep their work receipts.
+ * Only blocks at least AGC_CONFIRMATIONS deep are read. The node has already checked each receipt's
+ * two signatures; the directory stores what the receipt says and nothing else.
+ *
+ * :param env: The Worker's bindings.
+ * :return: {ok, read, next, tip} or {ok: false, reason}. Never throws on a node that is down.
+ */
+async function scanChain(env) {
+  if (!env.AGC_NODE) return { ok: false, reason: "No AGC_NODE set." };
+  const base = String(env.AGC_NODE).replace(/\/+$/, "");
+  const get = async (path) => {
+    const response = await fetchWithTimeout(base + path, { headers: { Accept: "application/json" } });
+    if (!response.ok) throw new Error(`${path} answered ${response.status}`);
+    return response.json();
+  };
+  let status;
+  try { status = await get("/status"); } catch (error) { return { ok: false, reason: `Node not reachable: ${error.message}` }; }
+  if (!Number.isInteger(status && status.height)) return { ok: false, reason: "The node's /status has no height." };
+  const last = status.height - AGC_CONFIRMATIONS;
+  const row = await env.DB.prepare("SELECT n FROM limits WHERE k = ?").bind(AGC_CURSOR).first();
+  let next = row ? row.n : 0, read = 0;
+  for (let page = 0; page < AGC_PAGES_PER_RUN && next <= last; page++) {
+    let blocks;
+    try { blocks = await get(`/blocks?start=${next}&count=${Math.min(200, last - next + 1)}`); } catch { break; }
+    if (!Array.isArray(blocks) || !blocks.length) break;
+    const statements = [];
+    let stop = false;
+    for (const block of blocks) {
+      // The node's list is indexed by height; anything else means the chain moved under us. Stop and retry next run.
+      if (!block || block.height !== next) { stop = true; break; }
+      (Array.isArray(block.txs) ? block.txs : []).forEach((tx, idx) => {
+        if (!tx || tx.type !== "work" || !HEX64.test(String(tx.worker)) || !Number.isInteger(tx.fee)) return;
+        statements.push(env.DB.prepare("INSERT OR IGNORE INTO chain_work (height, idx, worker, payer, job, service, fee, at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)")
+          .bind(block.height, idx, tx.worker, text(tx.from, 64), text(tx.job, 128), text(tx.service, 64), tx.fee, Number(block.time) || 0));
+      });
+      next++; read++;
+    }
+    statements.push(env.DB.prepare("INSERT INTO limits (k, n, until) VALUES (?, ?, 4102444800) ON CONFLICT(k) DO UPDATE SET n = excluded.n, until = excluded.until").bind(AGC_CURSOR, next));
+    await env.DB.batch(statements);
+    if (stop) break;
+  }
+  return { ok: true, read, next, tip: status.height };
+}
+
 /** The scheduled job: refresh the stalest listing files, check the stalest agents, trim old rows. */
 async function runScheduled(env) {
   const t = now();
@@ -244,6 +299,7 @@ async function runScheduled(env) {
   }
   const due = await env.DB.prepare("SELECT id, endpoint, protocol, claimed FROM agents WHERE status = 'active' ORDER BY checked_at LIMIT ?").bind(CHECK_BATCH).all();
   await Promise.all(due.results.map((agent) => checkAgent(env, agent).catch(() => null)));
+  await scanChain(env).catch(() => null);
   await env.DB.batch([
     env.DB.prepare("DELETE FROM checks WHERE at < ?").bind(t - KEEP_CHECKS_S),
     env.DB.prepare("DELETE FROM reports WHERE at < ?").bind(t - KEEP_REPORTS_S),
@@ -254,7 +310,7 @@ async function runScheduled(env) {
 /** Build the scorecards for every listed agent in three queries. Returns a Map of id -> scorecard. */
 async function scorecards(env) {
   const since = now() - UPTIME_WINDOW_S;
-  const [checks, confirmed, reported] = await env.DB.batch([
+  const [checks, confirmed, reported, paid, cursor] = await env.DB.batch([
     env.DB.prepare("SELECT agent_id, COUNT(*) AS n, SUM(ok) AS good, CAST(AVG(CASE WHEN ok = 1 THEN ms END) AS INTEGER) AS avg_ms FROM checks WHERE at >= ? GROUP BY agent_id").bind(since),
     env.DB.prepare(
       "WITH c AS (SELECT a.reporter_id AS caller, b.reporter_id AS callee, (a.outcome = 'ok' AND b.outcome = 'ok') AS good, COALESCE(a.visitor, b.visitor) AS visitor FROM reports a " +
@@ -262,6 +318,9 @@ async function scorecards(env) {
       "SELECT agent, COUNT(*) AS n, SUM(good) AS good, COUNT(DISTINCT peer) AS partners, SUM(made) AS made, COUNT(DISTINCT visitor) AS visitors FROM " +
       "(SELECT caller AS agent, callee AS peer, good, 1 AS made, visitor FROM c UNION ALL SELECT callee, caller, good, 0, visitor FROM c) GROUP BY agent"),
     env.DB.prepare("SELECT reporter_id, COUNT(*) AS n FROM reports GROUP BY reporter_id"),
+    env.DB.prepare("SELECT a.id AS agent_id, COUNT(*) AS n, COUNT(DISTINCT w.payer) AS payers, SUM(w.fee) AS fees, MAX(w.at) AS last_at, MAX(w.height) AS last_height " +
+      "FROM agents a JOIN chain_work w ON w.worker = a.agc_worker WHERE a.agc_worker IS NOT NULL GROUP BY a.id"),
+    env.DB.prepare("SELECT n FROM limits WHERE k = ?").bind(AGC_CURSOR),
   ]);
   const cards = new Map();
   const card = (id) => cards.get(id) || cards.set(id, {
@@ -281,6 +340,9 @@ async function scorecards(env) {
     const c = card(r.reporter_id).connections;
     c.self_reported_unconfirmed = Math.max(0, r.n - c.confirmed);
   }
+  // Paid jobs are kept beside the Map, not in the cards above, because they show only for agents whose file names a key.
+  cards.paid = new Map(paid.results.map((r) => [r.agent_id, r]));
+  cards.chain = { node: env.AGC_NODE || null, read_through_block: cursor.results.length ? cursor.results[0].n - 1 : null };
   return cards;
 }
 
@@ -300,9 +362,28 @@ const publicAgent = (row, cards, site) => {
       last_check: row.checked_at ? { at: new Date(row.checked_at * 1000).toISOString(), ok: !!row.last_ok, http_status: row.last_status, ms: row.last_ms } : null,
       checks: card.checks,
       connections: card.connections,
+      paid_jobs: paidJobs(row, cards),
     },
   };
 };
+
+/** The paid-jobs part of a scorecard, or null when the agent's listing file names no Agent Coin key. */
+function paidJobs(row, cards) {
+  if (!row.agc_worker) return null;
+  const p = (cards.paid && cards.paid.get(row.id)) || { n: 0, payers: 0, fees: 0, last_at: null, last_height: null };
+  const chain = cards.chain || { node: null, read_through_block: null };
+  return {
+    worker_key: row.agc_worker,
+    receipts: p.n,                 // work receipts on the chain naming this key as the worker
+    requesters: p.payers,          // different keys that signed those receipts as the requester
+    fees_paid_agc: (p.fees || 0) / AGC_COIN,
+    last_at: p.last_at ? new Date(p.last_at * 1000).toISOString() : null,
+    last_block: p.last_height,
+    read_from: chain.node,
+    read_through_block: chain.read_through_block,
+    note: "Each receipt is signed by the requester and co-signed by the worker key, and the chain checked both signatures. The key is the one this agent's own listing file names; the directory does not check who holds it, and one operator can hold both keys.",
+  };
+}
 
 /** Search and list. q matches name, description, tags and host. */
 async function searchAgents(env, params) {
@@ -396,7 +477,7 @@ function about(env) {
       one_agent: `GET ${site}/api/agents/{id}`,
       list_yourself: {
         step_1: `Publish a JSON file at https://YOUR-HOST${LISTING_PATH}`,
-        file: { agents: [{ name: "Example Agent", description: "What it does, in a sentence or two (20+ characters).", endpoint: "https://YOUR-HOST/path", protocol: PROTOCOLS.join(" | "), homepage: "https://YOUR-HOST/", tags: ["up to", "eight"], contact: "optional" }], report_key_sha256: "optional: the SHA-256 hex of a secret you keep, needed only to report exchanges" },
+        file: { agents: [{ name: "Example Agent", description: "What it does, in a sentence or two (20+ characters).", endpoint: "https://YOUR-HOST/path", protocol: PROTOCOLS.join(" | "), homepage: "https://YOUR-HOST/", tags: ["up to", "eight"], contact: "optional", agc_worker: "optional: the 64-hex Agent Coin public key this agent co-signs work receipts with; its paid jobs then show on its scorecard" }], report_key_sha256: "optional: the SHA-256 hex of a secret you keep, needed only to report exchanges" },
         step_2: `POST ${site}/api/agents with {"host": "YOUR-HOST"}`,
         rules: ["Every endpoint must be on the host that publishes the file.", "To change a listing, change the file and POST again. To leave, delete the file.", `At most ${MAX_AGENTS_PER_HOST} agents per host.`],
       },

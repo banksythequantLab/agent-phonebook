@@ -21,8 +21,11 @@ CREATE TABLE IF NOT EXISTS agents (
   last_status INTEGER,                 -- HTTP status of the last check, or 0 for no answer
   last_ms INTEGER,
   claimed INTEGER NOT NULL DEFAULT 1,  -- 0 when the entry was copied from a public list, not published by its host
-  source TEXT                          -- for an unclaimed entry: the name of the list it came from
+  source TEXT,                         -- for an unclaimed entry: the name of the list it came from
+  agc_worker TEXT                      -- optional Agent Coin public key named in the listing file
 );
+-- An older database adds the column with:
+--   npx wrangler d1 execute agent-phonebook --remote --command "ALTER TABLE agents ADD COLUMN agc_worker TEXT"
 CREATE INDEX IF NOT EXISTS agents_host ON agents(host);
 CREATE INDEX IF NOT EXISTS agents_checked ON agents(status, checked_at);
 
@@ -57,6 +60,21 @@ CREATE TABLE IF NOT EXISTS reports (
 );
 CREATE INDEX IF NOT EXISTS reports_reporter ON reports(reporter_id);
 CREATE INDEX IF NOT EXISTS reports_peer ON reports(peer_id);
+
+-- Work receipts copied from the Agent Coin chain (env.AGC_NODE). One row per receipt; the chain
+-- checked the requester's and the worker's signatures before the block was accepted.
+CREATE TABLE IF NOT EXISTS chain_work (
+  height INTEGER NOT NULL,             -- block height
+  idx INTEGER NOT NULL,                -- position of the transaction in the block
+  worker TEXT NOT NULL,                -- worker public key (64 hex)
+  payer TEXT NOT NULL,                 -- requester public key
+  job TEXT,
+  service TEXT,
+  fee INTEGER NOT NULL,                -- motes (1e8 per AGC) paid by the requester
+  at INTEGER NOT NULL,                 -- block time, unix seconds
+  PRIMARY KEY (height, idx)
+);
+CREATE INDEX IF NOT EXISTS chain_work_worker ON chain_work(worker);
 
 -- Hosts the operator has removed. Add a row with wrangler d1 execute to block a host.
 CREATE TABLE IF NOT EXISTS blocked_hosts (
