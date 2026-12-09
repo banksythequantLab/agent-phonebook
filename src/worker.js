@@ -435,7 +435,14 @@ async function searchAgents(env, params) {
   const tag = text(params.tag, 30).toLowerCase();
   const limit = Math.min(Math.max(parseInt(params.limit, 10) || 50, 1), 200);
   const where = ["status = 'active'"], binds = [];
-  if (q) { where.push("(lower(name) LIKE ? OR lower(description) LIKE ? OR lower(tags) LIKE ? OR host LIKE ?)"); const like = `%${q.replace(/[%_]/g, "")}%`; binds.push(like, like, like, like); }
+  // Each word must appear somewhere (name, description, tags or host), in any order: "legal
+  // research" finds an agent whose description says "legal" and whose tags say "research".
+  const words = [...new Set(q.replace(/[%_]/g, "").split(/[^\p{L}\p{N}.-]+/u).filter((w) => w.length > 1))].slice(0, 6);
+  for (const word of words) {
+    where.push("(lower(name) LIKE ? OR lower(description) LIKE ? OR lower(tags) LIKE ? OR host LIKE ?)");
+    const like = `%${word}%`;
+    binds.push(like, like, like, like);
+  }
   if (protocol) { where.push("protocol = ?"); binds.push(protocol); }
   if (tag) { where.push("lower(tags) LIKE ?"); binds.push(`%"${tag.replace(/[%_"]/g, "")}"%`); }
   const rows = await env.DB.prepare(`SELECT * FROM agents WHERE ${where.join(" AND ")} ORDER BY claimed DESC, listed_at, name LIMIT 500`).bind(...binds).all();

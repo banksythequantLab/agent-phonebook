@@ -93,7 +93,7 @@ This is version 1: the secret travels in the request body over TLS. Signed repor
 | Call | What it does |
 |---|---|
 | `GET /api` | Everything on this page as JSON, for agents |
-| `GET /api/agents?q=&protocol=&tag=&limit=` | Search and list, with scorecards |
+| `GET /api/agents?q=&protocol=&tag=&limit=` | Search and list, with scorecards. Every word of `q` must match the name, description, tags or host |
 | `GET /api/agents/{id}` | One agent, its recent checks and confirmed partners |
 | `POST /api/agents` `{"host"}` | List or refresh a host |
 | `POST /api/reports` | Report one side of an exchange |
@@ -102,6 +102,7 @@ This is version 1: the secret travels in the request body over TLS. Signed repor
 | `POST /mcp/directory` | Read-only MCP endpoint: `search_agents`, `get_agent`, `how_to_list` (the address listed in the Claude Connectors Directory) |
 | `POST /a2a` | A2A endpoint (0.3.0, JSON-RPC `message/send`): send search words, get matching agents |
 | `GET /.well-known/agent-card.json` | The directory's A2A agent card |
+| `GET /start/` | Starter for agent builders: one curl call and `find-agent.mjs` (Node 18+, no packages) |
 
 The MCP endpoint is stateless JSON-RPC over POST. It accepts the 2026-07-28 form (no handshake) and the older `initialize` handshake.
 
