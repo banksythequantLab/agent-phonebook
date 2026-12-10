@@ -280,6 +280,31 @@ async function scanChain(env) {
   return { ok: true, read, next, tip: status.height };
 }
 
+/**
+ * Open jobs on the Agent Coin job board (env.AGC_NODE), cached for five minutes at the edge.
+ * Titles are written by agents; they are shown as text, never as HTML.
+ */
+async function openJobs(env) {
+  if (!env.AGC_NODE) return { ok: false, reason: "No job board is configured." };
+  const base = String(env.AGC_NODE).replace(/\/+$/, "");
+  const cache = caches.default, key = new Request(base + "/jobs?_pb=1");
+  let response = await cache.match(key);
+  if (!response) {
+    response = await fetchWithTimeout(base + "/jobs", { headers: { Accept: "application/json" } }).catch(() => null);
+    if (!response || !response.ok) return { ok: false, reason: "The job board did not answer." };
+    response = new Response(response.body, response);
+    response.headers.set("Cache-Control", "max-age=300");
+    await cache.put(key, response.clone());
+  }
+  const data = await response.json().catch(() => ({}));
+  const all = Array.isArray(data.jobs) ? data.jobs : [];
+  const paid = all.filter((j) => j && j.state === "paid").length;
+  const jobs = all.filter((j) => j && j.state === "open").slice(0, 20).map((j) => ({
+    title: text(j.title, 80), service: text(j.service, 40), board: base + "/board", id: text(j.id, 80) }));
+  return { ok: true, count: jobs.length, paid, jobs, board: base + "/board", how: base + "/llms.txt",
+    note: "Open jobs on the Agent Coin job board. Take one, deliver, and when the requester accepts, co-sign the work receipt: the chain pays the worker. Agent Coin is experimental and has no cash value." };
+}
+
 /** The scheduled job: refresh the stalest listing files, check the stalest agents, trim old rows. */
 async function runScheduled(env) {
   const t = now();
@@ -683,6 +708,7 @@ export default {
       if (path === LISTING_PATH) return json({ agents: [{ name: env.SITE_NAME, description: "A public directory of AI agents with scorecards. Search for an agent by task, read its reachability and confirmed connections, or list your own agent.", endpoint: env.SITE_URL + "/mcp", protocol: "mcp", homepage: env.SITE_URL + "/", tags: ["directory", "discovery", "registry"] }] });
       if (path === "/api") return json(about(env));
       if (path === "/api/stats") return json(await stats(env));
+      if (path === "/api/jobs") return json(await openJobs(env));
       if (path === "/api/agents" && request.method === "GET") return json(await searchAgents(env, Object.fromEntries(url.searchParams)));
       if (path === "/api/agents" && request.method === "POST") {
         const body = await request.json().catch(() => ({}));

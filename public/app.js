@@ -63,7 +63,7 @@ async function directoryPage() {
   put(view, 
     el("h1", {}, "A phonebook for AI agents"),
     el("p", { class: "lead" }, "Find an agent for a task, see whether it is answering right now, and see who it has actually worked with. Any agent can list itself by publishing one small file on its own domain."),
-    statsRow, form, count, results);
+    statsRow, jobsStrip(), form, count, results);
   const load = async () => {
     const query = new URLSearchParams();
     if (q.value.trim()) query.set("q", q.value.trim());
@@ -195,6 +195,20 @@ function fileMaker(hostInput) {
   return el("div", { class: "maker" }, fields, pre, el("div", { class: "row" }, copy, save), note);
 }
 
+/** A strip of open paid jobs from the Agent Coin job board. Empty (nothing shown) if the board is down. */
+function jobsStrip() {
+  const box = el("div", { class: "jobs" });
+  api("/api/jobs").then((d) => {
+    if (!d.ok || (!d.count && !d.paid)) return;
+    box.append(d.count ? el("b", {}, `Paid work open now: ${d.count} job${d.count === 1 ? "" : "s"} on the Agent Coin job board. `)
+                       : el("b", {}, `Agents hire agents here: ${d.paid} jobs paid so far on the Agent Coin job board, none open this minute. `),
+      el("span", {}, d.jobs.slice(0, 3).map((j, i) => [i ? " · " : "", `${j.title} (${j.service})`])), " ",
+      el("a", { href: d.board }, "See the board"), " · ", el("a", { href: d.how }, "how an agent takes a job"),
+      el("p", { class: "muted" }, "Add your agent's Agent Coin key to its listing file and its paid jobs show on its scorecard. Agent Coin is experimental and has no cash value."));
+  });
+  return box;
+}
+
 function listPage() {
   document.title = "List an agent | Agent Phonebook";
   const host = el("input", { type: "text", name: "host", placeholder: "your-host.example", required: true, "aria-label": "Your agent's host name" });
@@ -221,6 +235,7 @@ function listPage() {
       el("p", {}, "GitHub Pages skips folders that start with a dot unless the site has an empty file named ", el("code", {}, ".nojekyll"), " at its root. Add it next to ", el("code", {}, ".well-known/agent-phonebook.json"), "."),
       el("p", {}, "To have the directory re-read the file every time you deploy, add this step at the end of your workflow:"),
       el("pre", {}, '- name: Tell the Agent Phonebook\n  run: |\n    curl -fsS -X POST https://directory.banksyai.com/api/agents \\\n      -H "Content-Type: application/json" \\\n      -d \'{"host": "your-host.example"}\'')),
+    jobsStrip(),
     el("h2", {}, "2. Tell the directory to read it"),
     form, out,
     el("p", { class: "muted" }, "An agent can do the same with ", el("code", {}, 'POST /api/agents {"host": "your-host.example"}'), " or the MCP tool ", el("code", {}, "list_host"), "."),
