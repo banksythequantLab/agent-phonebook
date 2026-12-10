@@ -7,6 +7,10 @@ an entry someone removed stays removed; entries that left their list are deliste
 
   python tools/load_imports.py            dry run: writes tools/imports.sql and prints counts
   python tools/load_imports.py --apply    also runs it against the remote database
+  python tools/load_imports.py --new-only --max 4500 --apply
+                                          staged load for the free plan (about 100,000 row writes a day): only entries
+                                          not yet in the directory, best first (a homepage, a real description), at most
+                                          --max a run; nothing is updated or delisted in this mode
 """
 import collections, json, os, re, subprocess, sys, time
 
@@ -39,7 +43,7 @@ def clean(v, n):
     return re.sub(r"\s+", " ", str(v or "")).strip()[:n]
 
 
-def main(apply):
+def main(apply, new_only=False, cap=None):
     skip = {r["host"] for r in d1("SELECT host FROM hosts UNION SELECT host FROM blocked_hosts")} | OWN
     known = {r["endpoint"]: r["source"] for r in d1("SELECT endpoint, source FROM agents")}
     t = int(time.time())
@@ -51,7 +55,10 @@ def main(apply):
         f = json.load(open(path, encoding="utf-8"))
         source = clean("%s (%s)" % (f["source"], f["source_url"]), 120)
         looks, doms, n, why = collections.Counter(), collections.Counter(), 0, collections.Counter()
-        for a in f["agents"]:
+        agents = f["agents"]
+        if new_only:   # best first: a homepage and a description of some length
+            agents = sorted(agents, key=lambda a: (not str(a.get("homepage") or "").startswith("https://"), len(a.get("description") or "") < 40))
+        for a in agents:
             ep, name, desc = a["endpoint"], clean(a["name"], 80), clean(a["description"], 500)
             host = ep.split("/")[2].lower()
             dom = ".".join(host.split(".")[-2:])
@@ -60,6 +67,10 @@ def main(apply):
                 why["own listing file / blocked / ours"] += 1; continue
             if ep in known and known[ep] != source:
                 why["already listed from elsewhere"] += 1; continue
+            if new_only and ep in known:
+                why["already loaded"] += 1; continue
+            if new_only and cap is not None and n >= cap:
+                why["left for a later run"] += 1; continue
             doms[dom] += 1
             if doms[dom] > PER_DOMAIN:
                 why["over 3 per domain"] += 1; continue
@@ -73,10 +84,12 @@ def main(apply):
             sql.append("INSERT OR IGNORE INTO agents (id, host, name, description, endpoint, protocol, homepage, tags, contact, status, listed_at, "
                        "refreshed_at, claimed, source) VALUES (%s, %s, %s, %s, %s, '%s', %s, '[\"%s\"]', NULL, 'active', %d, %d, 0, %s);"
                        % (q(id_), q(host), q(name), q(desc), q(ep), protocol, q(home), tag, t, t, q(source)))
-            sql.append("UPDATE agents SET name = %s, description = %s, homepage = %s, refreshed_at = %d, status = CASE WHEN status = 'removed' "
+            if not new_only:
+              sql.append("UPDATE agents SET name = %s, description = %s, homepage = %s, refreshed_at = %d, status = CASE WHEN status = 'removed' "
                        "THEN 'removed' ELSE 'active' END WHERE endpoint = %s AND claimed = 0 AND source = %s;" % (q(name), q(desc), q(home), t, q(ep), q(source)))
             n += 1
-        sql.append("UPDATE agents SET status = 'delisted' WHERE claimed = 0 AND source = %s AND status = 'active' AND refreshed_at < %d;" % (q(source), t))
+        if not new_only:
+          sql.append("UPDATE agents SET status = 'delisted' WHERE claimed = 0 AND source = %s AND status = 'active' AND refreshed_at < %d;" % (q(source), t))
         counts[fname] = (n, dict(why))
     open(os.path.join(HERE, "tools", "imports.sql"), "w", encoding="utf-8").write("\n".join(sql) + "\n")
     print(json.dumps(counts, indent=1))
@@ -87,4 +100,5 @@ def main(apply):
 
 
 if __name__ == "__main__":
-    main("--apply" in sys.argv)
+    cap = int(sys.argv[sys.argv.index("--max") + 1]) if "--max" in sys.argv else None
+    main("--apply" in sys.argv, "--new-only" in sys.argv, cap)

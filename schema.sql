@@ -22,7 +22,10 @@ CREATE TABLE IF NOT EXISTS agents (
   last_ms INTEGER,
   claimed INTEGER NOT NULL DEFAULT 1,  -- 0 when the entry was copied from a public list, not published by its host
   source TEXT,                         -- for an unclaimed entry: the name of the list it came from
-  agc_worker TEXT                      -- optional Agent Coin public key named in the listing file
+  agc_worker TEXT,                     -- optional Agent Coin public key named in the listing file
+  n30 INTEGER NOT NULL DEFAULT 0,      -- checks in the last 30 days (kept current when the agent is checked)
+  ok30 INTEGER NOT NULL DEFAULT 0,     -- of those, answered
+  avg30 INTEGER                        -- average response of the answered ones, ms
 );
 -- An older database adds the column with:
 --   npx wrangler d1 execute agent-phonebook --remote --command "ALTER TABLE agents ADD COLUMN agc_worker TEXT"

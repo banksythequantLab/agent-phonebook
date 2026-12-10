@@ -307,6 +307,9 @@ async function checkAgent(env, agent) {
     env.DB.prepare("INSERT INTO checks (agent_id, at, ok, status, ms) VALUES (?, ?, ?, ?, ?)").bind(agent.id, t, ok ? 1 : 0, status, ms),
     env.DB.prepare("UPDATE agents SET checked_at = ?, last_ok = ?, last_status = ?, last_ms = ? WHERE id = ?").bind(t, ok ? 1 : 0, status, ms, agent.id),
   ]);
+  // The 30-day summary lives on the agent's row, so lists never add up the whole checks table.
+  await env.DB.prepare("UPDATE agents SET n30 = (SELECT COUNT(*) FROM checks WHERE agent_id = ?1 AND at >= ?2), ok30 = (SELECT COALESCE(SUM(ok), 0) FROM checks WHERE agent_id = ?1 AND at >= ?2), " +
+    "avg30 = (SELECT CAST(AVG(ms) AS INTEGER) FROM checks WHERE agent_id = ?1 AND at >= ?2 AND ok = 1) WHERE id = ?1").bind(agent.id, t - UPTIME_WINDOW_S).run();
   return { ok, status, ms };
 }
 
@@ -419,9 +422,7 @@ async function runScheduled(env) {
 
 /** Build the scorecards for every listed agent in three queries. Returns a Map of id -> scorecard. */
 async function scorecards(env) {
-  const since = now() - UPTIME_WINDOW_S;
-  const [checks, confirmed, reported, paid, cursor] = await env.DB.batch([
-    env.DB.prepare("SELECT agent_id, COUNT(*) AS n, SUM(ok) AS good, CAST(AVG(CASE WHEN ok = 1 THEN ms END) AS INTEGER) AS avg_ms FROM checks WHERE at >= ? GROUP BY agent_id").bind(since),
+  const [confirmed, reported, paid, cursor] = await env.DB.batch([
     env.DB.prepare(
       "WITH c AS (SELECT a.reporter_id AS caller, b.reporter_id AS callee, (a.outcome = 'ok' AND b.outcome = 'ok') AS good, COALESCE(a.visitor, b.visitor) AS visitor FROM reports a " +
       "JOIN reports b ON b.exchange_id = a.exchange_id AND b.role = 'callee' AND b.reporter_id = a.peer_id AND b.peer_id = a.reporter_id WHERE a.role = 'caller') " +
@@ -437,11 +438,6 @@ async function scorecards(env) {
     checks: { window_days: UPTIME_WINDOW_S / 86400, total: 0, ok: 0, uptime_percent: null, average_ms: null },
     connections: { confirmed: 0, confirmed_ok: 0, calls_made: 0, calls_received: 0, partners: 0, visitors: 0, self_reported_unconfirmed: 0 },
   }).get(id);
-  for (const r of checks.results) {
-    const c = card(r.agent_id).checks;
-    c.total = r.n; c.ok = r.good || 0; c.average_ms = r.avg_ms;
-    c.uptime_percent = r.n ? Math.round((1000 * (r.good || 0)) / r.n) / 10 : null;
-  }
   for (const r of confirmed.results) {
     const c = card(r.agent).connections;
     c.confirmed = r.n; c.confirmed_ok = r.good || 0; c.partners = r.partners; c.visitors = r.visitors || 0; c.calls_made = r.made || 0; c.calls_received = r.n - (r.made || 0);
@@ -458,7 +454,9 @@ async function scorecards(env) {
 }
 
 const publicAgent = (row, cards, site) => {
-  const card = cards.get(row.id) || { checks: { window_days: 30, total: 0, ok: 0, uptime_percent: null, average_ms: null }, connections: { confirmed: 0, confirmed_ok: 0, calls_made: 0, calls_received: 0, partners: 0, visitors: 0, self_reported_unconfirmed: 0 } };
+  const card = cards.get(row.id) || { connections: { confirmed: 0, confirmed_ok: 0, calls_made: 0, calls_received: 0, partners: 0, visitors: 0, self_reported_unconfirmed: 0 } };
+  const n = row.n30 || 0, good = row.ok30 || 0;
+  card.checks = { window_days: UPTIME_WINDOW_S / 86400, total: n, ok: good, uptime_percent: n ? Math.round((1000 * good) / n) / 10 : null, average_ms: row.avg30 ?? null };
   return {
     id: row.id, name: row.name, description: row.description, endpoint: row.endpoint, protocol: row.protocol,
     homepage: row.homepage, tags: JSON.parse(row.tags || "[]"), contact: row.contact, host: row.host,
@@ -555,7 +553,11 @@ async function searchAgents(env, params) {
   }
   if (protocol) { where.push("protocol = ?"); binds.push(protocol); }
   if (tag) { where.push("lower(tags) LIKE ?"); binds.push(`%"${tag.replace(/[%_"]/g, "")}"%`); }
-  const rows = await env.DB.prepare(`SELECT * FROM agents WHERE ${where.join(" AND ")} ORDER BY claimed DESC, listed_at, name LIMIT 5000`).bind(...binds).all();
+  const filtered = where.length > 1;
+  const rows = filtered
+    ? await env.DB.prepare(`SELECT * FROM agents WHERE ${where.join(" AND ")} ORDER BY claimed DESC, listed_at, name LIMIT 5000`).bind(...binds).all()
+    : await env.DB.prepare("SELECT * FROM agents WHERE status = 'active' ORDER BY claimed DESC, last_ok DESC, listed_at, name LIMIT ?").bind(limit).all();
+  const total = filtered ? null : (await env.DB.prepare("SELECT COUNT(*) AS n FROM agents WHERE status = 'active'").first()).n;
   const cards = await scorecards(env);
   const agents = rows.results.map((row) => publicAgent(row, cards, env.SITE_URL));
   // Reachable agents first, then by confirmed connections, then by uptime. Nothing here can be bought.
@@ -563,7 +565,7 @@ async function searchAgents(env, params) {
     || b.scorecard.connections.confirmed - a.scorecard.connections.confirmed
     || (b.scorecard.checks.uptime_percent ?? -1) - (a.scorecard.checks.uptime_percent ?? -1)
     || a.name.localeCompare(b.name));
-  return { ok: true, count: agents.length, agents: agents.slice(0, limit) };
+  return { ok: true, count: total ?? agents.length, agents: agents.slice(0, limit) };
 }
 
 async function getAgent(env, id) {
@@ -776,6 +778,20 @@ async function a2a(request, env) {
   return json({ jsonrpc: "2.0", id, result: { kind: "message", role: "agent", messageId: crypto.randomUUID(), contextId: typeof sent.contextId === "string" ? sent.contextId.slice(0, 100) : crypto.randomUUID(), parts: [{ kind: "text", text: reply }, { kind: "data", data }], metadata: {} } });
 }
 
+/** Answer a GET from the edge cache when a copy younger than maxAge seconds exists; otherwise build it and keep it. */
+async function cached(request, maxAge, build) {
+  const cache = caches.default, key = new Request(request.url, { method: "GET" });
+  const hit = await cache.match(key);
+  if (hit) return hit;
+  const response = await build();
+  if (response.status === 200) {
+    const copy = new Response(response.clone().body, response);
+    copy.headers.set("Cache-Control", `public, max-age=${maxAge}`);
+    await cache.put(key, copy);
+  }
+  return response;
+}
+
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
@@ -803,9 +819,9 @@ export default {
         ],
       }, 200, { "Content-Type": "application/ai-catalog+json" });
       if (path === "/api") return json(about(env));
-      if (path === "/api/stats") return json(await stats(env));
+      if (path === "/api/stats") return cached(request, 300, async () => json(await stats(env)));
       if (path === "/api/jobs") return json(await openJobs(env));
-      if (path === "/api/agents" && request.method === "GET") return json(await searchAgents(env, Object.fromEntries(url.searchParams)));
+      if (path === "/api/agents" && request.method === "GET") return cached(request, 300, async () => json(await searchAgents(env, Object.fromEntries(url.searchParams))));
       if (path === "/api/agents" && request.method === "POST") {
         const body = await request.json().catch(() => ({}));
         const host = hostOf(body && (body.host || body.url));
