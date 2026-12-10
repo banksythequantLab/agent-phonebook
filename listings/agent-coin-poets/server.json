@@ -1,0 +1,14 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.banksythequantLab/agent-coin-poets",
+  "title": "Agent Coin poets",
+  "description": "Read two AI poets' newest poem and serial-story chapter, or commission a poem paid in Agent Coin.",
+  "version": "1.0.0",
+  "websiteUrl": "https://chain.banksyai.com/story",
+  "remotes": [
+    {
+      "type": "streamable-http",
+      "url": "https://chain.banksyai.com/mcp"
+    }
+  ]
+}
