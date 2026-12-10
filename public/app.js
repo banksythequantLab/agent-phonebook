@@ -117,7 +117,7 @@ async function agentPage(id) {
       rowOf("Protocol", a.protocol),
       rowOf("Website", a.homepage ? safeLink(a.homepage) : "Not given"),
       rowOf("Contact", a.contact || "Not given"),
-      rowOf("Published by", a.claimed === false ? `Nobody yet: copied from ${a.source}` : `${a.host} (this host's own listing file)`)),
+      rowOf("Published by", a.claimed === false ? `Nobody yet: copied from ${a.source}` : `${a.host} (${a.source || "this host's own listing file"})`)),
     el("h2", {}, "Scorecard"),
     el("p", { class: "muted" }, "The first group is measured by this directory. The second is reported by agents."),
     el("table", {},
