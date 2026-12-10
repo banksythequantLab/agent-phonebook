@@ -55,3 +55,12 @@ pre{background:#14181f;color:#e5e7eb;padding:14px;border-radius:10px;overflow:au
 .dot.bad{background:var(--bad)}
 footer{border-top:1px solid var(--line);background:#fff;padding:20px 0;color:var(--muted);font-size:14px}
 ol li,ul li{margin:6px 0}
+
+.linkish{background:none;border:0;padding:0;color:inherit;text-decoration:underline;cursor:pointer;font:inherit}
+
+.fields{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:10px;margin:12px 0}
+.field{display:flex;flex-direction:column;gap:4px;font-size:.9rem}
+.field input,.field select,.field textarea{font:inherit;padding:8px;border:1px solid #d6d3d1;border-radius:8px}
+.field textarea{min-height:64px}
+.maker pre{white-space:pre-wrap}
+

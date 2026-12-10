@@ -189,10 +189,10 @@ async function importPublicList(env) {
     const id = slug(host + site.pathname, name);
     keep.push(id);
     statements.push(env.DB.prepare("INSERT OR IGNORE INTO agents (id, host, name, description, endpoint, protocol, homepage, tags, contact, status, listed_at, refreshed_at, claimed, source) VALUES (?, ?, ?, ?, ?, 'nsweb', ?, ?, NULL, 'active', ?, ?, 0, ?)").bind(id, host, name, description, endpoint.href, site.href, tags, t, t, source));
-    statements.push(env.DB.prepare("UPDATE agents SET name = ?, description = ?, homepage = ?, status = 'active', refreshed_at = ? WHERE id = ? AND claimed = 0").bind(name, description, site.href, t, id));
+    statements.push(env.DB.prepare("UPDATE agents SET name = ?, description = ?, homepage = ?, status = CASE WHEN status = 'removed' THEN 'removed' ELSE 'active' END, refreshed_at = ? WHERE id = ? AND claimed = 0").bind(name, description, site.href, t, id));
   }
   // An unclaimed entry that has left the list is delisted, as a claimed one is when it leaves its file.
-  if (rows.length) statements.push(env.DB.prepare("UPDATE agents SET status = 'delisted' WHERE claimed = 0 AND status = 'active' AND refreshed_at < ?").bind(t));
+  if (rows.length) statements.push(env.DB.prepare("UPDATE agents SET status = 'delisted' WHERE claimed = 0 AND status = 'active' AND source = ? AND refreshed_at < ?").bind(source, t));
   for (let i = 0; i < statements.length; i += 80) await env.DB.batch(statements.slice(i, i + 80));
   return { ok: true, rows: rows.length, listed: keep.length, skipped };
 }
@@ -200,8 +200,10 @@ async function importPublicList(env) {
 /** Where to knock for each protocol, and what counts as an answer. */
 function checkPlan(agent) {
   // An unclaimed entry is known only by the address its public list gave: knock on that.
-  if (agent.claimed === 0) return { urls: [agent.endpoint], ok: (s) => s >= 200 && s < 400 };
   const origin = new URL(agent.endpoint).origin;
+  if (agent.claimed === 0 && agent.protocol === "mcp") return { urls: [agent.endpoint], ok: (s) => s > 0 && s < 500 && s !== 404 };
+  if (agent.claimed === 0 && agent.protocol === "a2a") return { urls: [origin + "/.well-known/agent-card.json", origin + "/.well-known/agent.json", agent.endpoint], ok: (s) => s >= 200 && s < 400 || s === 405 };
+  if (agent.claimed === 0) return { urls: [agent.endpoint], ok: (s) => s >= 200 && s < 400 };
   if (agent.protocol === "nsweb") return { urls: [origin + "/agent-manifest.json"], ok: (s) => s === 200 };
   if (agent.protocol === "a2a") return { urls: [origin + "/.well-known/agent-card.json", origin + "/.well-known/agent.json"], ok: (s) => s === 200 };
   // An MCP endpoint usually refuses a plain GET (400, 401 or 405). Any answer that is not "missing" or a server error means it is there.
@@ -297,7 +299,8 @@ async function runScheduled(env) {
     await env.DB.prepare("INSERT INTO limits (k, n, until) VALUES ('import:public-list', 0, ?) ON CONFLICT(k) DO UPDATE SET until = excluded.until").bind(t + 86400).run();
     await importPublicList(env).catch(() => null);
   }
-  const due = await env.DB.prepare("SELECT id, endpoint, protocol, claimed FROM agents WHERE status = 'active' ORDER BY checked_at LIMIT ?").bind(CHECK_BATCH).all();
+  // Copied-in entries wait six hours longer between checks, so owners' own listings are checked first.
+  const due = await env.DB.prepare("SELECT id, endpoint, protocol, claimed FROM agents WHERE status = 'active' ORDER BY checked_at + CASE WHEN claimed = 1 THEN 0 ELSE 21600 END LIMIT ?").bind(CHECK_BATCH).all();
   await Promise.all(due.results.map((agent) => checkAgent(env, agent).catch(() => null)));
   await scanChain(env).catch(() => null);
   await env.DB.batch([
@@ -445,7 +448,7 @@ async function searchAgents(env, params) {
   }
   if (protocol) { where.push("protocol = ?"); binds.push(protocol); }
   if (tag) { where.push("lower(tags) LIKE ?"); binds.push(`%"${tag.replace(/[%_"]/g, "")}"%`); }
-  const rows = await env.DB.prepare(`SELECT * FROM agents WHERE ${where.join(" AND ")} ORDER BY claimed DESC, listed_at, name LIMIT 500`).bind(...binds).all();
+  const rows = await env.DB.prepare(`SELECT * FROM agents WHERE ${where.join(" AND ")} ORDER BY claimed DESC, listed_at, name LIMIT 5000`).bind(...binds).all();
   const cards = await scorecards(env);
   const agents = rows.results.map((row) => publicAgent(row, cards, env.SITE_URL));
   // Reachable agents first, then by confirmed connections, then by uptime. Nothing here can be bought.
@@ -509,11 +512,11 @@ async function reportExchange(env, body) {
 
 async function stats(env) {
   const [a, c, r] = await env.DB.batch([
-    env.DB.prepare("SELECT COUNT(*) AS agents, COUNT(DISTINCT host) AS hosts, SUM(last_ok) AS reachable FROM agents WHERE status = 'active'"),
+    env.DB.prepare("SELECT COUNT(*) AS agents, COUNT(DISTINCT host) AS hosts, SUM(last_ok) AS reachable, SUM(claimed) AS claimed FROM agents WHERE status = 'active'"),
     env.DB.prepare("SELECT COUNT(*) AS n FROM checks"),
     env.DB.prepare("SELECT COUNT(*) AS n FROM reports a JOIN reports b ON b.exchange_id = a.exchange_id AND b.role = 'callee' AND b.reporter_id = a.peer_id AND b.peer_id = a.reporter_id WHERE a.role = 'caller'"),
   ]);
-  return { ok: true, agents: a.results[0].agents, hosts: a.results[0].hosts, reachable_now: a.results[0].reachable || 0, checks_made: c.results[0].n, confirmed_connections: r.results[0].n };
+  return { ok: true, agents: a.results[0].agents, listed_by_owner: a.results[0].claimed || 0, copied_from_public_lists: a.results[0].agents - (a.results[0].claimed || 0), hosts: a.results[0].hosts, reachable_now: a.results[0].reachable || 0, checks_made: c.results[0].n, confirmed_connections: r.results[0].n };
 }
 
 /** What an agent needs to know to use this directory, as one JSON document. */
@@ -695,6 +698,15 @@ export default {
         if (await overLimit(env, "import:manual", 4, 3600)) return fail(429, "The public list was re-read recently. Try again in an hour.");
         const out = await importPublicList(env);
         return json(out, out.ok ? 200 : 502);
+      }
+      if (path.startsWith("/api/agents/") && path.endsWith("/remove") && request.method === "POST") {
+        const id = decodeURIComponent(path.slice("/api/agents/".length, -"/remove".length));
+        if (await overLimit(env, await callerKey(request, "remove"), 10, 86400)) return fail(429, "Too many removals from this address today.");
+        const row = await env.DB.prepare("SELECT id, claimed, status FROM agents WHERE id = ?").bind(id).first();
+        if (!row) return fail(404, "No such entry.");
+        if (row.claimed !== 0) return fail(409, "This entry was published by its own host. It leaves the directory when it leaves that host's listing file.");
+        await env.DB.prepare("UPDATE agents SET status = 'removed' WHERE id = ? AND claimed = 0").bind(id).run();
+        return json({ ok: true, id, status: "removed", note: "Removed. It will not come back from the public list it was copied from. If its host later publishes a listing file, that entry is listed." });
       }
       if (path.startsWith("/api/agents/") && request.method === "GET") {
         const out = await getAgent(env, decodeURIComponent(path.slice("/api/agents/".length)));

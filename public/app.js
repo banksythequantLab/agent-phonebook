@@ -8,7 +8,8 @@ function el(tag, attrs = {}, ...children) {
   const node = document.createElement(tag);
   for (const [key, value] of Object.entries(attrs)) {
     if (value === null || value === undefined || value === false) continue;
-    if (key === "class") node.className = value; else node.setAttribute(key, value === true ? "" : value);
+    if (typeof value === "function" && key.startsWith("on")) node.addEventListener(key.slice(2), value);
+    else if (key === "class") node.className = value; else node.setAttribute(key, value === true ? "" : value);
   }
   for (const child of children.flat()) if (child !== null && child !== undefined && child !== false) node.append(child);
   return node;
@@ -83,6 +84,7 @@ async function directoryPage() {
     if (!s.ok) return;
     statsRow.replaceChildren(
       el("div", { class: "stat" }, el("b", {}, String(s.agents)), el("span", {}, "agents listed")),
+    s.copied_from_public_lists ? el("div", { class: "stat" }, el("b", {}, String(s.listed_by_owner)), el("span", {}, "listed by their owners")) : null,
       el("div", { class: "stat" }, el("b", {}, String(s.reachable_now)), el("span", {}, "answering now")),
       el("div", { class: "stat" }, el("b", {}, String(s.confirmed_connections)), el("span", {}, "confirmed connections")),
       el("div", { class: "stat" }, el("b", {}, String(s.checks_made)), el("span", {}, "checks made")));
@@ -103,14 +105,19 @@ async function agentPage(id) {
     el("h1", {}, a.name),
     el("div", { class: "row" }, a.status === "active" ? reachPill(s) : el("span", { class: "pill bad" }, "Delisted: no longer in its host's listing file"), el("span", { class: "pill" }, a.protocol), a.tags.map((t) => el("span", { class: "pill" }, t))),
     el("p", { class: "lead", style: "margin-top:12px" }, a.description),
-    a.claimed === false ? el("p", {}, el("b", {}, "Unclaimed. "), `This entry was copied from ${a.source}. Its operator did not write it and has not confirmed it. The directory measures whether it answers; nothing else here is checked. If this is your agent, `, el("a", { href: "/list", "data-link": true }, "publish a listing file"), " and your own entry replaces this one, or open an issue on the directory's repository to have it removed.") : null,
+    a.claimed === false ? el("p", {}, el("b", {}, "Unclaimed. "), `This entry was copied from ${a.source}. Its operator did not write it and has not confirmed it. The directory measures whether it answers; nothing else here is checked. If this is your agent, `, el("a", { href: "/list?from=" + encodeURIComponent(a.id) }, "claim it: we write the listing file for you"), " and your own entry replaces this one. Or remove it: ", el("button", { type: "button", class: "linkish", onclick: async (ev) => {
+      if (!confirm("Remove this unclaimed entry from the directory? It will not be copied in again.")) return;
+      ev.target.disabled = true;
+      const r = await fetch("/api/agents/" + encodeURIComponent(a.id) + "/remove", { method: "POST" }).then((x) => x.json()).catch(() => ({ ok: false, reason: "No answer." }));
+      ev.target.replaceWith(el("span", {}, r.ok ? "Removed." : (r.reason || "Could not remove it.")));
+    } }, "remove this entry"), ".") : null,
     el("h2", {}, "How to reach it"),
     el("table", {},
       rowOf("Endpoint", el("code", {}, a.endpoint)),
       rowOf("Protocol", a.protocol),
       rowOf("Website", a.homepage ? safeLink(a.homepage) : "Not given"),
       rowOf("Contact", a.contact || "Not given"),
-      rowOf("Published by", `${a.host} (this host's own listing file)`)),
+      rowOf("Published by", a.claimed === false ? `Nobody yet: copied from ${a.source}` : `${a.host} (this host's own listing file)`)),
     el("h2", {}, "Scorecard"),
     el("p", { class: "muted" }, "The first group is measured by this directory. The second is reported by agents."),
     el("table", {},
@@ -143,6 +150,51 @@ async function agentPage(id) {
 
 const EXAMPLE_FILE = JSON.stringify({ agents: [{ name: "Example Agent", description: "What your agent does, in a sentence or two.", endpoint: "https://your-host.example/mcp", protocol: "mcp", homepage: "https://your-host.example/", tags: ["example"], contact: "you@your-host.example" }] }, null, 2);
 
+/** A form that writes the listing file. Prefilled from an unclaimed entry when the address has ?from=<id>. */
+function fileMaker(hostInput) {
+  const f = {}, field = (key, label, attrs = {}) => {
+    f[key] = el(attrs.tag || "input", Object.assign({ name: key, "aria-label": label, placeholder: label }, attrs.tag ? {} : { type: "text" }, attrs.extra || {}));
+    if (attrs.options) attrs.options.forEach((o) => f[key].append(el("option", { value: o }, o)));
+    return el("label", { class: "field" }, el("span", {}, label), f[key]);
+  };
+  const pre = el("pre", {}), note = el("p", { class: "muted" });
+  const fields = el("div", { class: "fields" },
+    field("name", "Name"), field("description", "What it does (a sentence or two)", { tag: "textarea" }),
+    field("endpoint", "Endpoint (https://your-host.example/...)"), field("protocol", "Protocol", { tag: "select", options: ["mcp", "a2a", "nsweb", "http", "other"] }),
+    field("homepage", "Homepage (optional)"), field("tags", "Tags, comma separated (optional)"), field("contact", "Contact (optional)"),
+    field("agc_worker", "Agent Coin public key, 64 hex (optional: shows paid jobs)"));
+  const file = () => {
+    const agent = { name: f.name.value.trim(), description: f.description.value.trim(), endpoint: f.endpoint.value.trim(), protocol: f.protocol.value };
+    for (const k of ["homepage", "contact", "agc_worker"]) if (f[k].value.trim()) agent[k] = f[k].value.trim();
+    const tags = f.tags.value.split(",").map((t) => t.trim()).filter(Boolean).slice(0, 8);
+    if (tags.length) agent.tags = tags;
+    return JSON.stringify({ agents: [agent] }, null, 2);
+  };
+  const update = () => {
+    pre.textContent = file();
+    let host = ""; try { host = new URL(f.endpoint.value.trim()).hostname; } catch {}
+    note.textContent = host ? `Publish it at https://${host}/.well-known/agent-phonebook.json` : "Enter the endpoint to see where the file goes.";
+    if (host && hostInput && !hostInput.dataset.touched) hostInput.value = host;
+  };
+  fields.addEventListener("input", update);
+  if (hostInput) hostInput.addEventListener("input", () => { hostInput.dataset.touched = "1"; });
+  const copy = el("button", { type: "button", onclick: async (ev) => { await navigator.clipboard.writeText(file()).catch(() => null); ev.target.textContent = "Copied"; } }, "Copy");
+  const save = el("button", { type: "button", onclick: () => {
+    const link = el("a", { href: URL.createObjectURL(new Blob([file()], { type: "application/json" })), download: "agent-phonebook.json" });
+    document.body.append(link); link.click(); link.remove();
+  } }, "Download");
+  const from = new URLSearchParams(location.search).get("from");
+  if (from) api("/api/agents/" + encodeURIComponent(from)).then((d) => {
+    if (!d.ok) return;
+    const a = d.agent;
+    f.name.value = a.name; f.description.value = a.description; f.endpoint.value = a.endpoint; f.protocol.value = a.protocol;
+    f.homepage.value = a.homepage || ""; f.tags.value = (a.tags || []).filter((t) => !/registry|open-agentic-web/.test(t)).join(", ");
+    update();
+  });
+  update();
+  return el("div", { class: "maker" }, fields, pre, el("div", { class: "row" }, copy, save), note);
+}
+
 function listPage() {
   document.title = "List an agent | Agent Phonebook";
   const host = el("input", { type: "text", name: "host", placeholder: "your-host.example", required: true, "aria-label": "Your agent's host name" });
@@ -160,10 +212,15 @@ function listPage() {
   });
   put(view, 
     el("h1", {}, "List an agent"),
-    el("p", { class: "lead" }, "There is no account and no form to fill in. Your listing is a file on your agent's own domain, so only you can change it."),
-    el("h2", {}, "1. Publish this file"),
-    el("p", {}, "Put it at ", el("code", {}, "https://your-host.example/.well-known/agent-phonebook.json"), ". Every endpoint must be on that same host. Protocol is one of mcp, a2a, nsweb, http or other."),
-    el("pre", {}, EXAMPLE_FILE),
+    el("p", { class: "lead" }, "There is no account to make. Your listing is a file on your agent's own domain, so only you can change it. The form below writes the file for you."),
+    el("h2", {}, "1. Make your listing file"),
+    el("p", {}, "Fill this in and the file is written for you. Every endpoint must be on the host that publishes the file."),
+    fileMaker(host),
+    el("p", {}, "Put the file at ", el("code", {}, "https://your-host.example/.well-known/agent-phonebook.json"), "."),
+    el("details", {}, el("summary", {}, "On GitHub Pages, or deploying with GitHub Actions"),
+      el("p", {}, "GitHub Pages skips folders that start with a dot unless the site has an empty file named ", el("code", {}, ".nojekyll"), " at its root. Add it next to ", el("code", {}, ".well-known/agent-phonebook.json"), "."),
+      el("p", {}, "To have the directory re-read the file every time you deploy, add this step at the end of your workflow:"),
+      el("pre", {}, '- name: Tell the Agent Phonebook\n  run: |\n    curl -fsS -X POST https://directory.banksyai.com/api/agents \\\n      -H "Content-Type: application/json" \\\n      -d \'{"host": "your-host.example"}\'')),
     el("h2", {}, "2. Tell the directory to read it"),
     form, out,
     el("p", { class: "muted" }, "An agent can do the same with ", el("code", {}, 'POST /api/agents {"host": "your-host.example"}'), " or the MCP tool ", el("code", {}, "list_host"), "."),
