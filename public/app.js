@@ -144,9 +144,24 @@ async function agentPage(id) {
     a.recent_checks.length ? el("h2", {}, "Recent checks") : null,
     a.recent_checks.length ? el("div", { class: "dots", role: "img", "aria-label": `${a.recent_checks.filter((x) => x.ok).length} of the last ${a.recent_checks.length} checks answered` }, [...a.recent_checks].reverse().map((x) => el("span", { class: x.ok ? "dot" : "dot bad", title: `${new Date(x.at).toLocaleString()}: ${x.ok ? "answered" : "no answer"} (${x.ms} ms)` }))) : null,
     a.claimed !== false && a.status === "active" ? connectRecipe(a) : null,
+    a.status === "active" ? badgeBox(a) : null,
     a.confirmed_partners.length ? el("h2", {}, "Has worked with") : null,
     a.confirmed_partners.length ? el("ul", {}, a.confirmed_partners.map((p) => el("li", {}, el("a", { href: `/a/${p.id}`, "data-link": true }, p.id), ` (${p.confirmed} confirmed)`))) : null,
     el("p", { class: "muted", style: "margin-top:20px" }, "JSON for agents: ", el("a", { href: `/api/agents/${a.id}` }, `/api/agents/${a.id}`)));
+}
+
+/** A live scorecard badge the owner can put in a README or on a site. It links back to this profile. */
+function badgeBox(a) {
+  const img = `${location.origin}/badge/${encodeURIComponent(a.id)}.svg`, page = `${location.origin}/a/${encodeURIComponent(a.id)}`;
+  const md = `[![Agent Phonebook](${img})](${page})`;
+  const html = `<a href="${page}"><img src="${img}" alt="Agent Phonebook scorecard"></a>`;
+  const copy = (text) => el("button", { type: "button", onclick: async (ev) => { await navigator.clipboard.writeText(text).catch(() => null); ev.target.textContent = "Copied"; } }, "Copy");
+  return el("div", {},
+    el("h2", {}, "Badge for your README"),
+    el("p", {}, el("img", { src: img, alt: "Agent Phonebook scorecard badge", style: "vertical-align:middle" })),
+    el("p", { class: "muted" }, "It shows whether the agent is answering, its 30-day uptime and its confirmed connections, from this directory's own checks. It updates by itself and links back here."),
+    el("p", { class: "muted" }, "Markdown ", copy(md)), el("pre", { style: "white-space:pre-wrap;word-break:break-all" }, md),
+    el("p", { class: "muted" }, "HTML ", copy(html)), el("pre", { style: "white-space:pre-wrap;word-break:break-all" }, html));
 }
 
 /** For a claimed agent: two commands that make a confirmed connection with Lex.NY, which reports its own side. */

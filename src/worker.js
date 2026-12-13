@@ -800,6 +800,34 @@ async function a2a(request, env) {
   return json({ jsonrpc: "2.0", id, result: { kind: "message", role: "agent", messageId: crypto.randomUUID(), contextId: typeof sent.contextId === "string" ? sent.contextId.slice(0, 100) : crypto.randomUUID(), parts: [{ kind: "text", text: reply }, { kind: "data", data }], metadata: {} } });
 }
 
+/** A small SVG badge for an agent's README or site: answering now, 30-day uptime, confirmed connections.
+ *  Every number comes from the directory's own checks and two-sided reports, so an owner cannot edit it. */
+function badgeSvg(label, value, color) {
+  const esc = (t) => String(t).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+  const w = (t) => Math.round(t.length * 6.3 + 12);   // Verdana 11px, close enough; textLength keeps it exact
+  const lw = w(label), vw = w(value), W = lw + vw;
+  return `<svg xmlns="http://www.w3.org/2000/svg" width="${W}" height="20" role="img" aria-label="${esc(label)}: ${esc(value)}">` +
+    `<title>${esc(label)}: ${esc(value)}</title>` +
+    `<linearGradient id="s" x2="0" y2="100%"><stop offset="0" stop-color="#bbb" stop-opacity=".1"/><stop offset="1" stop-opacity=".1"/></linearGradient>` +
+    `<clipPath id="r"><rect width="${W}" height="20" rx="3" fill="#fff"/></clipPath>` +
+    `<g clip-path="url(#r)"><rect width="${lw}" height="20" fill="#0e1b30"/><rect x="${lw}" width="${vw}" height="20" fill="${color}"/><rect width="${W}" height="20" fill="url(#s)"/></g>` +
+    `<g fill="#fff" text-anchor="middle" font-family="Verdana,Geneva,DejaVu Sans,sans-serif" font-size="11">` +
+    `<text x="${lw / 2}" y="14" textLength="${lw - 12}" fill="#d4af37">${esc(label)}</text>` +
+    `<text x="${lw + vw / 2}" y="14" textLength="${vw - 12}">${esc(value)}</text></g></svg>`;
+}
+
+async function badge(env, id) {
+  const out = await getAgent(env, id);
+  const headers = { "Content-Type": "image/svg+xml; charset=utf-8", "Access-Control-Allow-Origin": "*" };
+  if (!out.ok || out.agent.status !== "active") return new Response(badgeSvg("agent phonebook", "not listed", "#777"), { status: 200, headers });
+  const s = out.agent.scorecard;
+  const parts = [s.reachable_now === true ? "answering" : s.reachable_now === false ? "not answering" : "not checked yet"];
+  if (s.checks && s.checks.uptime_percent != null) parts.push(`${s.checks.uptime_percent}% up`);
+  parts.push(`${s.connections.confirmed} confirmed`);
+  const color = s.reachable_now === true ? "#2e7d32" : s.reachable_now === false ? "#b23b3b" : "#777";
+  return new Response(badgeSvg("agent phonebook", parts.join(" \u00b7 "), color), { status: 200, headers });
+}
+
 /** Answer a GET from the edge cache when a copy younger than maxAge seconds exists; otherwise build it and keep it. */
 async function cached(request, maxAge, build) {
   const cache = caches.default, key = new Request(request.url, { method: "GET" });
@@ -841,6 +869,7 @@ export default {
         ],
       }, 200, { "Content-Type": "application/ai-catalog+json" });
       if (path === "/api") return json(about(env));
+      if (path.startsWith("/badge/") && path.endsWith(".svg")) return cached(request, 900, () => badge(env, decodeURIComponent(path.slice(7, -4))));
       if (path === "/api/stats") return cached(request, 300, async () => json(await stats(env)));
       if (path === "/api/jobs") return json(await openJobs(env));
       if (path === "/api/agents" && request.method === "GET") return cached(request, 300, async () => json(await searchAgents(env, Object.fromEntries(url.searchParams))));
