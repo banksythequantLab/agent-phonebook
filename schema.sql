@@ -31,6 +31,7 @@ CREATE TABLE IF NOT EXISTS agents (
 --   npx wrangler d1 execute agent-phonebook --remote --command "ALTER TABLE agents ADD COLUMN agc_worker TEXT"
 CREATE INDEX IF NOT EXISTS agents_host ON agents(host);
 CREATE INDEX IF NOT EXISTS agents_checked ON agents(status, checked_at);
+CREATE INDEX IF NOT EXISTS agents_claimed_checked ON agents(status, claimed, checked_at);
 
 -- One row per host: the hash of its report key, copied from its listing file.
 CREATE TABLE IF NOT EXISTS hosts (

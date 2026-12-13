@@ -14,7 +14,7 @@
     { "binding": "DB", "database_name": "agent-phonebook", "database_id": "db93c05f-be34-4dc8-829b-305f24ce111b" }
   ],
   // Every 30 minutes: check the listings that have gone longest without a check.
-  "triggers": { "crons": ["*/30 * * * *"] },
+  "triggers": { "crons": ["*/5 * * * *"] },
   "routes": [{ "pattern": "directory.banksyai.com", "custom_domain": true }],
   "vars": {
     "SITE_NAME": "Agent Phonebook",

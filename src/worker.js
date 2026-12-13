@@ -15,7 +15,8 @@
 const LISTING_PATH = "/.well-known/agent-phonebook.json";
 const PROTOCOLS = ["mcp", "a2a", "nsweb", "http", "other"];
 const MAX_AGENTS_PER_HOST = 20;
-const CHECK_BATCH = 24;            // listings checked per scheduled run (keeps a run under the free plan's 50 subrequests)
+const CHECK_BATCH = 24;            // listings checked on a full run (every 30 min; refreshes and promotion use the other subrequests)
+const CHECK_BATCH_LIGHT = 32;      // listings checked on the light runs in between (every 5 min; checks only, under 50 subrequests)
 const CHECK_TIMEOUT_MS = 8000;
 const REFRESH_AFTER_S = 86400;     // re-read each host's listing file once a day
 const KEEP_CHECKS_S = 60 * 86400;
@@ -386,6 +387,10 @@ async function openJobs(env) {
 /** The scheduled job: refresh the stalest listing files, check the stalest agents, trim old rows. */
 async function runScheduled(env) {
   const t = now();
+  // The cron fires every 5 minutes. Only the runs at :00 and :30 refresh listing files, promote hosts and trim old rows;
+  // the others only check agents. Every query here reads a handful of rows through an index, not the whole table.
+  const full = new Date().getUTCMinutes() % 30 < 5;
+  if (!full) { await checkDue(env, CHECK_BATCH_LIGHT); return; }
   const stale = await env.DB.prepare("SELECT host FROM hosts WHERE refreshed_at < ? ORDER BY refreshed_at LIMIT 2").bind(t - REFRESH_AFTER_S).all();
   for (const row of stale.results) {
     const result = await listHost(env, row.host);
@@ -409,15 +414,24 @@ async function runScheduled(env) {
     await env.DB.prepare("INSERT INTO limits (k, n, until) VALUES ('import:public-list', 0, ?) ON CONFLICT(k) DO UPDATE SET until = excluded.until").bind(t + 86400).run();
     await importPublicList(env).catch(() => null);
   }
-  // Copied-in entries wait six hours longer between checks, so owners' own listings are checked first.
-  const due = await env.DB.prepare("SELECT id, endpoint, protocol, claimed FROM agents WHERE status = 'active' ORDER BY checked_at + CASE WHEN claimed = 1 THEN 0 ELSE 21600 END LIMIT ?").bind(CHECK_BATCH).all();
-  await Promise.all(due.results.map((agent) => checkAgent(env, agent).catch(() => null)));
+  await checkDue(env, CHECK_BATCH);
   await scanChain(env).catch(() => null);
   await env.DB.batch([
     env.DB.prepare("DELETE FROM checks WHERE at < ?").bind(t - KEEP_CHECKS_S),
     env.DB.prepare("DELETE FROM reports WHERE at < ?").bind(t - KEEP_REPORTS_S),
     env.DB.prepare("DELETE FROM limits WHERE until < ? AND k != 'import:public-list'").bind(t),
   ]);
+}
+
+/** Check the agents most due. Owners' own listings come first when not checked in the last hour; then the copied-in
+ *  entries checked longest ago. Two indexed queries (agents_claimed_checked, agents_checked). */
+async function checkDue(env, batch) {
+  const t = now();
+  const own = await env.DB.prepare("SELECT id, endpoint, protocol, claimed FROM agents WHERE status = 'active' AND claimed = 1 AND checked_at < ? ORDER BY checked_at LIMIT ?").bind(t - 3600, Math.ceil(batch / 4)).all();
+  const rest = await env.DB.prepare("SELECT id, endpoint, protocol, claimed FROM agents WHERE status = 'active' ORDER BY checked_at LIMIT ?").bind(batch).all();
+  const seen = new Set(), due = [];
+  for (const a of [...own.results, ...rest.results]) if (!seen.has(a.id) && due.length < batch) { seen.add(a.id); due.push(a); }
+  await Promise.all(due.map((agent) => checkAgent(env, agent).catch(() => null)));
 }
 
 /** Build the scorecards for every listed agent in three queries. Returns a Map of id -> scorecard. */
@@ -543,6 +557,12 @@ async function searchAgents(env, params) {
   const tag = text(params.tag, 30).toLowerCase();
   const limit = Math.min(Math.max(parseInt(params.limit, 10) || 50, 1), 200);
   const where = ["status = 'active'"], binds = [];
+  // Entries that never answer (three or more checks in 30 days, none good) are left out unless all=1 asks for them.
+  // 401-403 means the server is up but asks for a key or payment, so those stay listed.
+  const NEVER_ANSWERS = "(COALESCE(n30, 0) >= 3 AND COALESCE(ok30, 0) = 0 AND COALESCE(last_status, 0) NOT IN (401, 402, 403))";
+  const showAll = params.all === "1" || params.all === "true";
+  if (!showAll) where.push(`NOT ${NEVER_ANSWERS}`);
+  const base = where.length;
   // Each word must appear somewhere (name, description, tags or host), in any order: "legal
   // research" finds an agent whose description says "legal" and whose tags say "research".
   const words = [...new Set(q.replace(/[%_]/g, "").split(/[^\p{L}\p{N}.-]+/u).filter((w) => w.length > 1))].slice(0, 6);
@@ -553,19 +573,21 @@ async function searchAgents(env, params) {
   }
   if (protocol) { where.push("protocol = ?"); binds.push(protocol); }
   if (tag) { where.push("lower(tags) LIKE ?"); binds.push(`%"${tag.replace(/[%_"]/g, "")}"%`); }
-  const filtered = where.length > 1;
+  const filtered = where.length > base;
   const rows = filtered
-    ? await env.DB.prepare(`SELECT * FROM agents WHERE ${where.join(" AND ")} ORDER BY claimed DESC, listed_at, name LIMIT 5000`).bind(...binds).all()
-    : await env.DB.prepare("SELECT * FROM agents WHERE status = 'active' ORDER BY claimed DESC, last_ok DESC, listed_at, name LIMIT ?").bind(limit).all();
-  const total = filtered ? null : (await env.DB.prepare("SELECT COUNT(*) AS n FROM agents WHERE status = 'active'").first()).n;
+    ? await env.DB.prepare(`SELECT * FROM agents WHERE ${where.join(" AND ")} ORDER BY claimed DESC, last_ok DESC, listed_at, name LIMIT 5000`).bind(...binds).all()
+    : await env.DB.prepare(`SELECT * FROM agents WHERE ${where.join(" AND ")} ORDER BY claimed DESC, last_ok DESC, listed_at, name LIMIT ?`).bind(...binds, limit).all();
+  const total = filtered ? null : (await env.DB.prepare(`SELECT COUNT(*) AS n FROM agents WHERE ${where.join(" AND ")}`).first()).n;
+  const hidden = showAll ? 0 : (await env.DB.prepare(`SELECT COUNT(*) AS n FROM agents WHERE status = 'active' AND ${NEVER_ANSWERS}`).first()).n;
   const cards = await scorecards(env);
   const agents = rows.results.map((row) => publicAgent(row, cards, env.SITE_URL));
-  // Reachable agents first, then by confirmed connections, then by uptime. Nothing here can be bought.
-  agents.sort((a, b) => (b.scorecard.reachable_now === true) - (a.scorecard.reachable_now === true)
+  // Owners' own listings first, then reachable agents, then by confirmed connections, then by uptime. Nothing here can be bought.
+  agents.sort((a, b) => (b.claimed === true) - (a.claimed === true)
+    || (b.scorecard.reachable_now === true) - (a.scorecard.reachable_now === true)
     || b.scorecard.connections.confirmed - a.scorecard.connections.confirmed
     || (b.scorecard.checks.uptime_percent ?? -1) - (a.scorecard.checks.uptime_percent ?? -1)
     || a.name.localeCompare(b.name));
-  return { ok: true, count: total ?? agents.length, agents: agents.slice(0, limit) };
+  return { ok: true, count: total ?? agents.length, hidden_never_answer: hidden, agents: agents.slice(0, limit) };
 }
 
 async function getAgent(env, id) {
