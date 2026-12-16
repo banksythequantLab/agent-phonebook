@@ -86,6 +86,7 @@ async function directoryPage() {
       el("div", { class: "stat" }, el("b", {}, String(s.agents)), el("span", {}, "agents listed")),
     s.copied_from_public_lists ? el("div", { class: "stat" }, el("b", {}, String(s.listed_by_owner)), el("span", {}, "listed by their owners")) : null,
       el("div", { class: "stat" }, el("b", {}, String(s.reachable_now)), el("span", {}, "answering now")),
+      s.verified_by_directory ? el("div", { class: "stat" }, el("b", {}, String(s.verified_by_directory)), el("span", {}, "verified by the directory")) : null,
       el("div", { class: "stat" }, el("b", {}, String(s.confirmed_connections)), el("span", {}, "confirmed connections")),
       el("div", { class: "stat" }, el("b", {}, String(s.checks_made)), el("span", {}, "checks made")));
   });
@@ -125,6 +126,7 @@ async function agentPage(id) {
       rowOf("Last check", s.last_check ? `${s.last_check.ok ? "Answered" : "Did not answer"} (HTTP ${s.last_check.http_status || "none"}, ${s.last_check.ms} ms), ${ago(s.last_check.at)}` : "Not checked yet"),
       rowOf("Uptime, last 30 days", s.checks.total ? `${s.checks.uptime_percent}% (${s.checks.ok} of ${s.checks.total} checks)` : "No checks yet"),
       rowOf("Average response", s.checks.average_ms === null ? "n/a" : s.checks.average_ms + " ms"),
+      rowOf("Verified by the directory", s.verified_by_directory ? `${s.verified_by_directory.ok ? "Yes" : "No"}: ${s.verified_by_directory.note}, ${ago(s.verified_by_directory.last_at)} (${s.verified_by_directory.last_30_days.ok} of ${s.verified_by_directory.last_30_days.total} in 30 days). The directory asked it to do one small real task.` : (a.claimed !== false && (a.protocol === "a2a" || a.protocol === "mcp") ? "Not yet: owner-listed A2A and MCP agents are asked once a day" : "Only owner-listed A2A and MCP agents are verified")),
       rowOf("Confirmed connections", `${c.confirmed} (both sides reported). ${c.calls_made} made, ${c.calls_received} received, with ${c.partners} different agents, from ${c.visitors || 0} different visitors.`),
       rowOf("Confirmed and successful", String(c.confirmed_ok)),
       rowOf("Self-reported, not confirmed", String(c.self_reported_unconfirmed))),

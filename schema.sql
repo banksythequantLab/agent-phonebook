@@ -93,3 +93,8 @@ CREATE TABLE IF NOT EXISTS limits (
   n INTEGER NOT NULL,
   until INTEGER NOT NULL
 );
+
+-- Verified by the directory (Dec 2026): a small real task the directory asks owner-listed A2A/MCP agents to do once a day.
+CREATE TABLE IF NOT EXISTS verifications (agent_id TEXT NOT NULL, at INTEGER NOT NULL, ok INTEGER NOT NULL, kind TEXT, note TEXT);
+CREATE INDEX IF NOT EXISTS verifications_agent ON verifications(agent_id, at);
+-- columns added to agents: verified_at, verified_ok, verified_kind, verified_note, verified_n30, verified_ok30
