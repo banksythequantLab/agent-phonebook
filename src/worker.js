@@ -19,7 +19,8 @@ const CHECK_BATCH = 24;            // listings checked on a full run (every 30 m
 const CHECK_BATCH_LIGHT = 32;      // listings checked on the light runs in between (every 5 min; checks only, under 50 subrequests)
 const CHECK_TIMEOUT_MS = 8000;
 const VERIFY_PER_RUN = 2;           // owner-listed agents asked to do one small real task per light run (at most 3 subrequests each)
-const VERIFY_EVERY_S = 86400;       // each agent at most once a day
+const VERIFY_EVERY_S = 86400;
+const VERIFY_TIMEOUT_MS = 30000;   // agents that answer with a language model often need 10 to 30 s       // each agent at most once a day
 const VERIFY_SKIP_HOSTS = ["bianhuakai.club"]; // agents whose messages create real orders are not sent test messages
 const REFRESH_AFTER_S = 86400;     // re-read each host's listing file once a day
 const KEEP_CHECKS_S = 60 * 86400;
@@ -325,7 +326,7 @@ async function checkAgent(env, agent) {
 async function verifyAgent(env, agent) {
   const t = now();
   const rpc = async (body, extra = {}) => {
-    const r = await fetchWithTimeout(agent.endpoint, { method: "POST", headers: { "Content-Type": "application/json", Accept: "application/json, text/event-stream", ...extra }, body: JSON.stringify(body) }, 15000);
+    const r = await fetchWithTimeout(agent.endpoint, { method: "POST", headers: { "Content-Type": "application/json", Accept: "application/json, text/event-stream", ...extra }, body: JSON.stringify(body) }, VERIFY_TIMEOUT_MS);
     const text = await r.text();
     let data = null;
     try { data = JSON.parse(text); } catch {
@@ -356,7 +357,7 @@ async function verifyAgent(env, agent) {
         note = ok ? `listed ${tools.length} tool${tools.length === 1 ? "" : "s"} over MCP` : `MCP tools/list returned no tools (HTTP ${list.status})`;
       }
     }
-  } catch (error) { ok = false; note = "no answer within 15 s"; }
+  } catch (error) { ok = false; note = `no answer within ${VERIFY_TIMEOUT_MS / 1000} s`; }
   const kind = agent.protocol;
   await env.DB.batch([
     env.DB.prepare("INSERT INTO verifications (agent_id, at, ok, kind, note) VALUES (?, ?, ?, ?, ?)").bind(agent.id, t, ok ? 1 : 0, kind, note.slice(0, 120)),
