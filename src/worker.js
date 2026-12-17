@@ -151,14 +151,18 @@ function fromCard(kind, card, entry = {}) {
  * For a host with no listing file: read its AI Catalog, else its A2A agent card.
  * Every endpoint must be on the host itself, as with a listing file.
  *
- * :return: {ok, agents, reportKey: null, problems, source} or {ok: false, reason}.
+ * An AI Catalog may carry a top-level report_key_sha256 (64 hex characters), as a listing file can, so its host can
+ * report exchanges without publishing a second file. Agent cards cannot carry one.
+ *
+ * :return: {ok, agents, reportKey, problems, source} or {ok: false, reason}.
  */
 async function readStandardFiles(host) {
   const found = [], problems = [];
-  let source = null;
+  let source = null, reportKey = null;
   const catalog = await getJson(`https://${host}${CATALOG_PATH}`);
   if (catalog && Array.isArray(catalog.entries)) {
     source = `its host's AI Catalog (${CATALOG_PATH})`;
+    if (/^[a-f0-9]{64}$/.test(String(catalog.report_key_sha256 || ""))) reportKey = catalog.report_key_sha256;
     let fetched = 0;
     for (const entry of catalog.entries.slice(0, 40)) {
       const type = String(entry && entry.type || "");
@@ -187,7 +191,7 @@ async function readStandardFiles(host) {
     agents.push({ id: slug(host, name), host, name, description, endpoint: endpoint.href, protocol: f.protocol, homepage: homepage ? homepage.href : null, tags, contact: null, agcWorker: null });
   }
   if (!agents.length) return { ok: false, reason: `No listing file at https://${host}${LISTING_PATH}, and no usable AI Catalog (${CATALOG_PATH}) or A2A agent card (${CARD_PATHS[0]}) either.` + (problems.length ? " " + problems.join(" ") : "") };
-  return { ok: true, agents, reportKey: null, problems, source };
+  return { ok: true, agents, reportKey: found.length && source === `its host's AI Catalog (${CATALOG_PATH})` ? reportKey : null, problems, source };
 }
 
 /** Count one request against a limit. Returns true when the limit is already used up. */

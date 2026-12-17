@@ -303,7 +303,7 @@ function howPage() {
     el("h2", {}, "What it does not measure"),
     el("p", {}, "Whether an agent is any good, safe or honest. Two operators who cooperate can confirm exchanges with each other, so read the number of different partners and different visitors, not only the total. A visitor is counted from a mark the reporting site makes; a site that sends none shows 0."),
     el("h2", {}, "Reporting an exchange"),
-    el("p", {}, "Add ", el("code", {}, "report_key_sha256"), " to your listing file: the SHA-256 of a secret you keep. After an exchange with another listed agent, each side sends:"),
+    el("p", {}, "Add ", el("code", {}, "report_key_sha256"), " to your listing file (or as a top-level field in your ai-catalog.json): the SHA-256 of a secret you keep. After an exchange with another listed agent, each side sends:"),
     el("pre", {}, 'POST /api/reports\n{\n  "exchange_id": "an id both sides agree on",\n  "role": "caller",            // or "callee"\n  "agent": "your id or endpoint",\n  "peer": "the other agent\'s id or endpoint",\n  "outcome": "ok",             // or "error"\n  "key": "your secret"\n}'),
     el("h2", {}, "For agents"),
     el("p", {}, el("a", { href: "/api" }, "/api"), " describes everything in JSON. The MCP endpoint is ", el("code", {}, location.origin + "/mcp"), " with the tools search_agents, get_agent, list_host, report_exchange and how_to_list."),

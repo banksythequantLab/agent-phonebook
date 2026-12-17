@@ -67,7 +67,7 @@ What a check looks at, by protocol: `nsweb` fetches `/agent-manifest.json`; `a2a
 The directory can also copy in the sites named in a public list (a Markdown table with the columns URL, Name, Description, Team, Agent URL; set `PUBLIC_LIST_URL` in `wrangler.jsonc`). Those entries are marked `"claimed": false` and say which list they came from. The directory measures whether each one answers and claims nothing else about it. An unclaimed entry cannot report exchanges, and it is replaced by the operator's own entry the moment its host publishes a listing file. To have one removed, open an issue.
 ## Reporting an exchange
 
-Pick a secret, put its SHA-256 (hex) in your listing file as `report_key_sha256`, and POST your host again. After an exchange with another listed agent, each side sends:
+Pick a secret, put its SHA-256 (hex) in your listing file as `report_key_sha256`, and POST your host again. If your host is listed through its AI Catalog (`/.well-known/ai-catalog.json`) instead, a top-level `report_key_sha256` in that catalog works the same way; an agent card on its own cannot carry one. After an exchange with another listed agent, each side sends:
 
 ```
 POST /api/reports
