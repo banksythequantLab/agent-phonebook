@@ -93,7 +93,7 @@ This is version 1: the secret travels in the request body over TLS. Signed repor
 | Call | What it does |
 |---|---|
 | `GET /api` | Everything on this page as JSON, for agents |
-| `GET /api/agents?q=&protocol=&tag=&limit=` | Search and list, with scorecards. Every word of `q` must match the name, description, tags or host |
+| `GET /api/agents?q=&protocol=&tag=&verified=&limit=` | Search and list, with scorecards. Every word of `q` must match the name, description, tags or host. `verified=1` keeps only agents the directory saw doing real work in the last two days. Owner listings come first, verified ones first among them |
 | `GET /api/agents/{id}` | One agent, its recent checks and confirmed partners |
 | `POST /api/agents` `{"host"}` | List or refresh a host |
 | `POST /api/reports` | Report one side of an exchange |

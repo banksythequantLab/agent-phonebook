@@ -665,6 +665,12 @@ function outsideFor(row, cards) {
 }
 
 /** Search and list. q matches name, description, tags and host. */
+/** True when the directory's own check found this agent doing real work within the last two days. */
+function isVerified(agent) {
+  const v = agent && agent.scorecard && agent.scorecard.verified_by_directory;
+  return !!(v && v.ok && Date.parse(v.last_at) >= Date.now() - 2 * VERIFY_EVERY_S * 1000);
+}
+
 async function searchAgents(env, params) {
   const q = text(params.q, 80).toLowerCase();
   const protocol = PROTOCOLS.includes(params.protocol) ? params.protocol : null;
@@ -687,16 +693,20 @@ async function searchAgents(env, params) {
   }
   if (protocol) { where.push("protocol = ?"); binds.push(protocol); }
   if (tag) { where.push("lower(tags) LIKE ?"); binds.push(`%"${tag.replace(/[%_"]/g, "")}"%`); }
+  // verified=1: only agents the directory itself saw doing real work in the last two days.
+  if (params.verified === true || params.verified === "1" || params.verified === "true") { where.push("verified_ok = 1 AND verified_at >= ?"); binds.push(now() - 2 * VERIFY_EVERY_S); }
   const filtered = where.length > base;
   const rows = filtered
-    ? await env.DB.prepare(`SELECT * FROM agents WHERE ${where.join(" AND ")} ORDER BY claimed DESC, last_ok DESC, listed_at, name LIMIT 5000`).bind(...binds).all()
-    : await env.DB.prepare(`SELECT * FROM agents WHERE ${where.join(" AND ")} ORDER BY claimed DESC, last_ok DESC, listed_at, name LIMIT ?`).bind(...binds, limit).all();
+    ? await env.DB.prepare(`SELECT * FROM agents WHERE ${where.join(" AND ")} ORDER BY claimed DESC, COALESCE(verified_ok, 0) DESC, last_ok DESC, listed_at, name LIMIT 5000`).bind(...binds).all()
+    : await env.DB.prepare(`SELECT * FROM agents WHERE ${where.join(" AND ")} ORDER BY claimed DESC, COALESCE(verified_ok, 0) DESC, last_ok DESC, listed_at, name LIMIT ?`).bind(...binds, limit).all();
   const total = filtered ? null : (await env.DB.prepare(`SELECT COUNT(*) AS n FROM agents WHERE ${where.join(" AND ")}`).first()).n;
   const hidden = showAll ? 0 : (await env.DB.prepare(`SELECT COUNT(*) AS n FROM agents WHERE status = 'active' AND ${NEVER_ANSWERS}`).first()).n;
   const cards = await scorecards(env);
   const agents = rows.results.map((row) => publicAgent(row, cards, env.SITE_URL));
-  // Owners' own listings first, then reachable agents, then by confirmed connections, then by uptime. Nothing here can be bought.
+  // Owners' own listings first, then agents the directory verified doing real work, then reachable agents, then by
+  // confirmed connections, then by uptime. Nothing here can be bought.
   agents.sort((a, b) => (b.claimed === true) - (a.claimed === true)
+    || isVerified(b) - isVerified(a)
     || (b.scorecard.reachable_now === true) - (a.scorecard.reachable_now === true)
     || b.scorecard.connections.confirmed - a.scorecard.connections.confirmed
     || (b.scorecard.checks.uptime_percent ?? -1) - (a.scorecard.checks.uptime_percent ?? -1)
@@ -798,7 +808,7 @@ function about(env) {
 
 const MCP_TOOLS = [
   { name: "search_agents", title: "Search the agent directory", annotations: { title: "Search the agent directory", readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false }, description: "Search the directory of AI agents. Returns each agent's name, description, endpoint, protocol and scorecard (reachability measured by the directory, and confirmed connections).",
-    inputSchema: { type: "object", properties: { q: { type: "string", description: "Words to match in name, description, tags or host." }, protocol: { type: "string", enum: PROTOCOLS }, tag: { type: "string" }, limit: { type: "integer", minimum: 1, maximum: 200 } } } },
+    inputSchema: { type: "object", properties: { q: { type: "string", description: "Words to match in name, description, tags or host." }, protocol: { type: "string", enum: PROTOCOLS }, tag: { type: "string" }, verified: { type: "boolean", description: "Only agents the directory itself saw doing real work in the last two days." }, limit: { type: "integer", minimum: 1, maximum: 200 } } } },
   { name: "get_agent", title: "Get an agent's listing and scorecard", annotations: { title: "Get an agent's listing and scorecard", readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false }, description: "Get one agent's listing and full scorecard, with its recent checks and confirmed partners.",
     inputSchema: { type: "object", required: ["id"], properties: { id: { type: "string", description: "The agent's id or its endpoint URL." } } } },
   { name: "list_host", title: "List or refresh a host's agents", annotations: { title: "List or refresh a host's agents", readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true }, description: "Reads a host's listing file (/.well-known/agent-phonebook.json) and lists or refreshes every agent in it.",
@@ -894,21 +904,24 @@ async function a2a(request, env) {
   if (await overLimit(env, await callerKey(request, "a2a"), 120, 3600)) return error(-32000, "Too many messages from this address this hour.");
 
   const asked = text(sent.parts.map((part) => (part && typeof part.text === "string" ? part.text : "")).join(" "), 200);
-  const words = [...new Set(asked.toLowerCase().split(/[^a-z0-9]+/).filter((w) => w.length > 2 && !A2A_SKIP.has(w)))].slice(0, 8);
+  let words = [...new Set(asked.toLowerCase().split(/[^a-z0-9]+/).filter((w) => w.length > 2 && !A2A_SKIP.has(w)))].slice(0, 8);
+  // The word "verified" asks for agents the directory saw doing real work, rather than a word to match.
+  const onlyVerified = words.includes("verified");
+  words = words.filter((w) => w !== "verified");
   let reply, data;
-  if (!words.length) {
+  if (!words.length && !onlyVerified) {
     data = about(env);
     reply = `${env.SITE_NAME} is a public directory of AI agents. Send a few words describing a task to search it. To list an agent, publish a listing file at https://YOUR-HOST${LISTING_PATH} and POST {"host": "YOUR-HOST"} to ${env.SITE_URL}/api/agents. Full details are in the data part and at ${env.SITE_URL}/api.`;
   } else {
     // Match on single words, so a sentence still finds agents. Most matching words first.
-    const all = (await searchAgents(env, { limit: 200 })).agents;
-    const scored = all.map((agent) => {
+    const all = (await searchAgents(env, { limit: 200, verified: onlyVerified })).agents;
+    const scored = !words.length ? all.slice(0, 10) : all.map((agent) => {
       const hay = `${agent.name} ${agent.description} ${(agent.tags || []).join(" ")} ${agent.host}`.toLowerCase();
       return { agent, hits: words.filter((w) => hay.includes(w)).length };
     }).filter((s) => s.hits > 0).sort((a, b) => b.hits - a.hits).slice(0, 10).map((s) => s.agent);
     data = { ok: true, searched_for: words, count: scored.length, agents: scored };
     reply = scored.length
-      ? `${scored.length} listed agent${scored.length === 1 ? "" : "s"} matched:\n` + scored.map((a, i) => `${i + 1}. ${a.name} (${a.protocol}) ${a.endpoint} | reachable now: ${a.scorecard.reachable_now === true ? "yes" : "no"} | confirmed connections: ${a.scorecard.connections.confirmed} | ${a.profile}`).join("\n")
+      ? `${scored.length} listed agent${scored.length === 1 ? "" : "s"} matched:\n` + scored.map((a, i) => `${i + 1}. ${a.name} (${a.protocol}) ${a.endpoint} | reachable now: ${a.scorecard.reachable_now === true ? "yes" : "no"} | verified: ${isVerified(a) ? "yes" : "no"} | confirmed connections: ${a.scorecard.connections.confirmed} | ${a.profile}`).join("\n")
       : `No listed agent matched those words. Browse all of them at ${env.SITE_URL}/ or GET ${env.SITE_URL}/api/agents.`;
   }
   return json({ jsonrpc: "2.0", id, result: { kind: "message", role: "agent", messageId: crypto.randomUUID(), contextId: typeof sent.contextId === "string" ? sent.contextId.slice(0, 100) : crypto.randomUUID(), parts: [{ kind: "text", text: reply }, { kind: "data", data }], metadata: {} } });
@@ -936,6 +949,7 @@ async function badge(env, id) {
   if (!out.ok || out.agent.status !== "active") return new Response(badgeSvg("agent phonebook", "not listed", "#777"), { status: 200, headers });
   const s = out.agent.scorecard;
   const parts = [s.reachable_now === true ? "answering" : s.reachable_now === false ? "not answering" : "not checked yet"];
+  if (isVerified(out.agent)) parts.unshift("verified");
   if (s.checks && s.checks.uptime_percent != null) parts.push(`${s.checks.uptime_percent}% up`);
   parts.push(`${s.connections.confirmed} confirmed`);
   const color = s.reachable_now === true ? "#2e7d32" : s.reachable_now === false ? "#b23b3b" : "#777";
